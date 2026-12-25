@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Vulcan Token Router
+Comment=Route local AI API clients and track token usage
+Comment[zh_CN]=管理本机 AI 接入、模型路由和用量
+Exec=vulcan-token-router
+Icon=vulcan-token-router
+Terminal=false
+Categories=Utility;

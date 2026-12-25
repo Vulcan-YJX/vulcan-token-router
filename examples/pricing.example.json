@@ -1,0 +1,31 @@
+{
+  "rules": [
+    {
+      "label": "标准价（示例）",
+      "upstream": "replace-with-upstream-id",
+      "model": "replace-with-real-model-id",
+      "currency": "CNY",
+      "input": "2",
+      "output": "8",
+      "cache_read": "0.2",
+      "cache_write": "2",
+      "priority": 0
+    },
+    {
+      "label": "夜间价（示例）",
+      "upstream": "replace-with-upstream-id",
+      "model": "replace-with-real-model-id",
+      "currency": "CNY",
+      "input": "1",
+      "output": "4",
+      "cache_read": "0.1",
+      "cache_write": "1",
+      "daily": {
+        "start": "23:00:00",
+        "end": "05:00:00",
+        "offset_minutes": 480
+      },
+      "priority": 0
+    }
+  ]
+}

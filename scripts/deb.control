@@ -1,0 +1,10 @@
+Package: vulcan-token-router
+Version: @VERSION@-1
+Section: utils
+Priority: optional
+Architecture: @ARCH@
+Maintainer: Vulcan Token Router Contributors
+Depends: libc6 (>= @GLIBC@), libgcc-s1, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libwayland-client0
+Description: Local AI API router with a native desktop interface
+ Configure local clients, route AI API requests and estimate token costs.
+ The background service listens on loopback only.
