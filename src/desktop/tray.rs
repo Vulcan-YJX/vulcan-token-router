@@ -213,6 +213,9 @@ impl Tray {
             && ctx.input(|i| i.viewport().close_requested())
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            #[cfg(target_os = "macos")]
+            os::mac::hide();
+            #[cfg(not(target_os = "macos"))]
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             self.hidden = true;
         }
@@ -226,6 +229,8 @@ impl Tray {
 
     fn show(&mut self, ctx: &Context) {
         self.hidden = false;
+        #[cfg(target_os = "macos")]
+        os::mac::reveal();
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -251,13 +256,75 @@ mod os {
         menu::{Menu, MenuEvent, MenuItem},
     };
 
+    #[cfg(target_os = "macos")]
+    pub(super) mod mac {
+        use std::cell::RefCell;
+
+        use objc2::{MainThreadMarker, rc::Weak};
+        use objc2_app_kit::{NSApplication, NSView, NSWindow};
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+        thread_local! {
+            static WINDOW: RefCell<Weak<NSWindow>> = RefCell::new(Weak::default());
+        }
+
+        pub(super) fn register(frame: &eframe::Frame) -> anyhow::Result<()> {
+            let _main = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("不在主线程"))?;
+            let handle = frame.window_handle()?;
+            let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+                anyhow::bail!("找不到 AppKit 窗口");
+            };
+            // SAFETY: The frame supplies a live NSView, borrowed on the AppKit main thread.
+            let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+            let window = view
+                .window()
+                .ok_or_else(|| anyhow::anyhow!("找不到主窗口"))?;
+            WINDOW.with(|slot| slot.replace(Weak::from_retained(&window)));
+            Ok(())
+        }
+
+        pub(in crate::desktop) fn hide() {
+            if let Some(main) = MainThreadMarker::new() {
+                // Keep the window ordered so Dock activation can unhide it.
+                NSApplication::sharedApplication(main).hide(None);
+            }
+        }
+
+        pub(in crate::desktop) fn reveal() {
+            // AppKit menu actions run on the main thread. Restore before asking
+            // egui to repaint: a hidden/occluded window may not receive redraws.
+            let Some(main) = MainThreadMarker::new() else {
+                return;
+            };
+            if let Some(window) = WINDOW.with(|slot| slot.borrow().load()) {
+                let app = NSApplication::sharedApplication(main);
+                if app.isHidden() {
+                    app.unhide(None);
+                }
+                if window.isMiniaturized() {
+                    window.deminiaturize(None);
+                }
+                window.makeKeyAndOrderFront(None);
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+            }
+        }
+    }
+
     const SHOW_ID: &str = "vulcan-tray-show";
     const QUIT_ID: &str = "vulcan-tray-quit";
 
     pub(super) fn bind_events(notify: Notify) {
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| match event.id().0.as_str() {
-            SHOW_ID => notify.send(Event::Show),
-            QUIT_ID => notify.send(Event::Quit),
+            SHOW_ID | QUIT_ID => {
+                #[cfg(target_os = "macos")]
+                mac::reveal();
+                notify.send(if event.id().0 == SHOW_ID {
+                    Event::Show
+                } else {
+                    Event::Quit
+                });
+            }
             _ => (),
         }));
     }
@@ -271,8 +338,14 @@ mod os {
         }
     }
 
-    pub(super) fn start(_: Notify, _: &tokio::runtime::Runtime, _: &eframe::Frame) -> Status {
-        match create() {
+    pub(super) fn start(_: Notify, _: &tokio::runtime::Runtime, frame: &eframe::Frame) -> Status {
+        #[cfg(windows)]
+        let _ = frame;
+        match (|| {
+            #[cfg(target_os = "macos")]
+            mac::register(frame)?;
+            create()
+        })() {
             Ok(native) => Status::Ready(native),
             Err(error) => {
                 eprintln!("Vulcan: 托盘启动失败：{error:#}");

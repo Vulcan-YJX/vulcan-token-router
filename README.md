@@ -48,7 +48,7 @@ bash scripts/run.sh
 
 - 不带参数运行：启动或复用后台进程，并打开桌面窗口。
 - `--background`：只启动后台，不打开界面。`--stop`：停止后台。`--serve`：前台运行，便于调试。`--port 17865`：覆盖默认端口，同一数据目录同一时间只允许一个实例；重开或停止这个实例时请使用相同端口。
-- 在 **后台设置** 打开「关闭时最小化到托盘」（默认关闭，保存在 `desktop.json`）。托盘就绪后点窗口关闭按钮，可用托盘菜单「打开窗口」恢复，或选「退出桌面（保留转发）」。未就绪时关闭窗口只退出桌面，不停止后台转发。
+- 在 **后台设置** 打开「关闭时最小化到托盘」（macOS 默认开启，其他平台默认关闭，保存在 `desktop.json`）。托盘就绪后点窗口关闭按钮，可用托盘菜单「打开窗口」恢复，macOS 也可点击程序坞图标恢复，或选「退出桌面（保留转发）」。未就绪时关闭窗口只退出桌面，不停止后台转发。
 - Linux 通过本机桌面会话 D-Bus 连接 StatusNotifierItem 托盘，只在托盘宿主就绪后注册。托盘未启动或重启时，保持桌面窗口运行即可自动重连，无需切换开关；连续失败时，重试间隔会逐步延长至最多 60 秒。若窗口在断开时已隐藏，会自动恢复。在 Ubuntu GNOME 上，若 Ubuntu AppIndicators 已安装但停用，可在「扩展」中启用，或运行 `gnome-extensions enable ubuntu-appindicators@ubuntu.com`。如果当前运行原生 Wayland，启用托盘开关后需重新打开 Vulcan，以在可用时改用 XWayland；没有 XWayland 时不隐藏窗口。
 - 导航栏 **后台设置** 的「登录自启动」开关控制当前用户登录时是否启动后台并应用最近一次成功的一键启动或重新启动方案（不会打开桌面窗口）：Linux 使用 XDG Autostart，macOS 使用 `LaunchAgents`，Windows 使用当前用户注册表 `Run`。这不是系统级服务，不会在用户登录前启动。先把二进制置于固定路径，移动后需重新注册自启动路径。macOS 上从旧版本升级且已开启自启动时，也需点击「重新注册自启动路径」。无桌面会话可用 `--background`，不加载图形界面。
 - `--data-dir` 打印数据目录。默认 Linux 为 `~/.local/share/vulcan-token-router`（尊重 `XDG_DATA_HOME`），macOS 为 `~/Library/Application Support/Vulcan Token Router`，Windows 为 `%LOCALAPPDATA%\VulcanTokenRouter`。`VULCAN_DATA_DIR` 可设绝对路径以隔离测试数据（此时不注册自启动；Unix 下目录须为 `0700`）。
@@ -86,7 +86,7 @@ bash scripts/package.sh --deb-config ./scripts/deb.control
 
 **修改 `.deb` 元数据：** 编辑 [scripts/deb.control](scripts/deb.control)。`Version: @VERSION@-1` 默认读取 Cargo 版本并附加 Debian 修订号，例如改成 `Version: 0.2.0-3` 即可独立指定安装包版本。也可调整维护者、简介和依赖；`@ARCH@` 根据 Rust 目标替换，`@GLIBC@` 根据编译后的 ELF 推导。构建需要 `dpkg-deb` 和 `readelf`（Ubuntu 的 `dpkg`、`binutils` 软件包）；要支持较旧的 Ubuntu，应在对应版本或兼容的构建环境编译。
 
-压缩包包含程序、说明、计价示例和字体许可，不含本机凭据。Linux 桌面窗口需要可用的 X11 或 Wayland 会话、OpenGL/EGL 驱动以及 `libxkbcommon`；无桌面机器仍可通过 `--background` 或 `--serve` 运行后台。自定义目标不代表能从任意主机直接交叉构建，需要相应工具链和 SDK。`.github/workflows/package.yml` 提供 Linux、Windows、macOS 的 x86_64 / ARM64 原生构建和测试矩阵；未签名打包件不等同于安装器，不包含代码签名或 macOS 公证。
+压缩包包含程序、说明、计价示例和字体许可，不含本机凭据。Linux 桌面窗口需要可用的 X11 或 Wayland 会话、OpenGL/EGL 驱动以及 `libxkbcommon`；无桌面机器仍可通过 `--background` 或 `--serve` 运行后台。自定义目标不代表能从任意主机直接交叉构建，需要相应工具链和 SDK。`.github/workflows/package.yml` 提供 Linux、Windows、macOS 的 x86_64 / ARM64 原生构建和测试矩阵；在 macOS 上打包时会对 `.app` 做临时签名（ad hoc）；压缩包不是安装器，不包含 Developer ID 签名或 macOS 公证。
 
 ```bash
 cargo fmt --check

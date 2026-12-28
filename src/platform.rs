@@ -104,6 +104,22 @@ pub fn run() -> Result<()> {
         return rt.block_on(crate::server::serve(listener, dir));
     }
     if mode == "open" {
+        // Finder normally reuses an app instance, but launching a second copy
+        // (for example from the DMG) can bypass that behavior.
+        #[cfg(target_os = "macos")]
+        let _desktop_lock = {
+            init_dir(&dir)?;
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join("desktop-instance.lock"))?;
+            match lock.try_lock() {
+                Ok(()) => lock,
+                Err(fs::TryLockError::WouldBlock) => return Ok(()),
+                Err(err) => return Err(err).context("无法锁定桌面实例"),
+            }
+        };
         return crate::desktop::run(port, dir, rt);
     }
     rt.block_on(async {
@@ -115,6 +131,21 @@ pub fn run() -> Result<()> {
     })
 }
 
+fn service_executable() -> Result<PathBuf> {
+    let exe = env::current_exe()?;
+    #[cfg(target_os = "macos")]
+    if let Some(macos) = exe.parent().filter(|path| path.ends_with("Contents/MacOS"))
+        && let Some(contents) = macos.parent()
+        && contents.join("Info.plist").is_file()
+    {
+        // Do not launch the app bundle's registered GUI executable as a daemon.
+        let helper = contents.join("Helpers/vulcan-token-router-service");
+        ensure!(helper.is_file(), "应用缺少后台服务程序，请重新安装");
+        return Ok(helper);
+    }
+    Ok(exe)
+}
+
 pub async fn ensure_running(port: u16, dir: &std::path::Path) -> Result<()> {
     if connect(port, dir).await.is_ok() {
         return Ok(());
@@ -124,7 +155,7 @@ pub async fn ensure_running(port: u16, dir: &std::path::Path) -> Result<()> {
         .append(true)
         .create(true)
         .open(dir.join("router.log"))?;
-    let mut cmd = Command::new(env::current_exe()?);
+    let mut cmd = Command::new(service_executable()?);
     cmd.arg("--serve")
         .arg("--port")
         .arg(port.to_string())

@@ -31,6 +31,45 @@ const CARD: Color32 = Color32::from_rgb(30, 24, 26);
 const EDGE: Color32 = Color32::from_rgb(67, 47, 50);
 const INK: Color32 = Color32::from_rgb(247, 233, 228);
 
+// The custom panels use a fixed dark palette. Native widgets and floating
+// surfaces must use that same palette even when the OS reports light mode.
+fn install_theme(ctx: &Context) {
+    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(11.0, 6.0);
+    style.spacing.interact_size.y = 28.0;
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = BG;
+    v.window_fill = CARD;
+    v.extreme_bg_color = NAV;
+    v.faint_bg_color = CARD;
+    v.selection.bg_fill = Color32::from_rgb(83, 48, 42);
+    v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACTION;
+    v.window_stroke = egui::Stroke::new(1.0, EDGE);
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, EDGE);
+    for (widgets, fill, stroke) in [
+        (&mut v.widgets.inactive, Color32::from_rgb(38, 29, 32), EDGE),
+        (
+            &mut v.widgets.hovered,
+            Color32::from_rgb(56, 38, 39),
+            ACCENT,
+        ),
+        (&mut v.widgets.active, Color32::from_rgb(71, 43, 36), ACTION),
+        (&mut v.widgets.open, Color32::from_rgb(50, 34, 36), ACCENT),
+    ] {
+        widgets.bg_fill = fill;
+        widgets.weak_bg_fill = fill;
+        widgets.bg_stroke = egui::Stroke::new(1.0, stroke);
+        widgets.fg_stroke.color = if stroke == ACTION { ACTION } else { INK };
+        widgets.corner_radius = 7.into();
+    }
+    v.override_text_color = Some(INK);
+    style.visuals = v;
+    ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.set_theme(egui::Theme::Dark);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Usage,
@@ -109,39 +148,7 @@ impl Desktop {
             Err(e) => (Preferences::default(), Some((true, format!("{e:#}")))),
         };
         fonts::install(ctx);
-        let mut style = (*ctx.style()).clone();
-        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-        style.spacing.button_padding = Vec2::new(11.0, 6.0);
-        style.spacing.interact_size.y = 28.0;
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = BG;
-        v.window_fill = CARD;
-        v.extreme_bg_color = NAV;
-        v.faint_bg_color = CARD;
-        v.selection.bg_fill = Color32::from_rgb(83, 48, 42);
-        v.selection.stroke = egui::Stroke::new(1.0, ACCENT);
-        v.hyperlink_color = ACTION;
-        v.window_stroke = egui::Stroke::new(1.0, EDGE);
-        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, EDGE);
-        for (widgets, fill, stroke) in [
-            (&mut v.widgets.inactive, Color32::from_rgb(38, 29, 32), EDGE),
-            (
-                &mut v.widgets.hovered,
-                Color32::from_rgb(56, 38, 39),
-                ACCENT,
-            ),
-            (&mut v.widgets.active, Color32::from_rgb(71, 43, 36), ACTION),
-            (&mut v.widgets.open, Color32::from_rgb(50, 34, 36), ACCENT),
-        ] {
-            widgets.bg_fill = fill;
-            widgets.weak_bg_fill = fill;
-            widgets.bg_stroke = egui::Stroke::new(1.0, stroke);
-            widgets.fg_stroke.color = if stroke == ACTION { ACTION } else { INK };
-            widgets.corner_radius = 7.into();
-        }
-        v.override_text_color = Some(INK);
-        style.visuals = v;
-        ctx.set_style(style);
+        install_theme(ctx);
         let launch = preferences.launch.clone();
         let applied_launch = has_applied_clients(&dir);
         let mut app = Self {
@@ -613,4 +620,35 @@ pub fn run(port: u16, dir: PathBuf, runtime: tokio::runtime::Runtime) -> Result<
         }),
     )
     .map_err(|e| anyhow::anyhow!("无法打开桌面窗口：{e}"))
+}
+
+#[cfg(test)]
+mod theme_tests {
+    use super::*;
+
+    #[test]
+    fn desktop_palette_survives_system_appearance_changes() {
+        let ctx = Context::default();
+        install_theme(&ctx);
+        for system_theme in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    system_theme: Some(system_theme),
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert_eq!(ctx.theme(), egui::Theme::Dark);
+                    let style = ctx.style();
+                    let v = &style.visuals;
+                    assert_eq!(v.panel_fill, BG);
+                    assert_eq!(v.window_fill, CARD);
+                    assert_eq!(v.extreme_bg_color, NAV);
+                    assert_eq!(v.override_text_color, Some(INK));
+                    assert_eq!(v.widgets.inactive.bg_fill, Color32::from_rgb(38, 29, 32));
+                    assert_eq!(v.widgets.inactive.weak_bg_fill, v.widgets.inactive.bg_fill);
+                    assert_eq!(v.widgets.inactive.fg_stroke.color, INK);
+                },
+            );
+        }
+    }
 }

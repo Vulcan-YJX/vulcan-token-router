@@ -4197,7 +4197,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vulcan-token-router"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4207,6 +4207,8 @@ dependencies = [
  "futures-util",
  "json5",
  "libc",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
  "raw-window-handle",
  "reqwest",
  "ring",

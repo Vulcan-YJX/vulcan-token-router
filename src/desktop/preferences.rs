@@ -7,7 +7,7 @@ use crate::{config, platform};
 
 const FILE: &str = "desktop.json";
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct Preferences {
     pub close_to_tray: bool,
@@ -18,6 +18,15 @@ pub(super) struct Preferences {
 pub(super) struct LaunchProfile {
     pub clients: Vec<(crate::config::Client, Option<super::api::ClientDraft>)>,
     pub models: super::api::ModelSelection,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            close_to_tray: cfg!(target_os = "macos"),
+            launch: LaunchProfile::default(),
+        }
+    }
 }
 
 impl Preferences {
@@ -67,10 +76,19 @@ mod tests {
     }
 
     #[test]
-    fn tray_preference_defaults_off_and_round_trips() -> Result<()> {
+    fn tray_preference_defaults_by_platform_and_round_trips() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().join("data");
-        assert!(!Preferences::load(&dir)?.close_to_tray);
+        assert_eq!(
+            Preferences::load(&dir)?.close_to_tray,
+            cfg!(target_os = "macos")
+        );
+        platform::init_dir(&dir)?;
+        fs::write(dir.join(FILE), "{}")?;
+        assert_eq!(
+            Preferences::load(&dir)?.close_to_tray,
+            cfg!(target_os = "macos")
+        );
         for close_to_tray in [true, false] {
             Preferences {
                 close_to_tray,

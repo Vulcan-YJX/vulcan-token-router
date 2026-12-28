@@ -58,7 +58,8 @@ fi
 if [[ "$archive" == zip ]]; then
   if ! command -v zip >/dev/null && ! command -v powershell.exe >/dev/null; then echo '需要 zip 或 powershell.exe' >&2; exit 1; fi
 fi
-cargo build --release --locked --target "$target" "${flags[@]}"
+# macOS ships Bash 3.2, which treats an empty array as unset under nounset.
+cargo build --release --locked --target "$target" ${flags[@]+"${flags[@]}"}
 base="$name-v$version-$target"
 mkdir -p "dist/$base"
 artifact="${CARGO_TARGET_DIR:-target}/$target/release/$binary"
@@ -68,10 +69,16 @@ case "$target" in
   *-apple-darwin)
     app='Vulcan Token Router.app'
     contents="dist/$base/$app/Contents"
-    mkdir -p "$contents/MacOS" "$contents/Resources"
+    mkdir -p "$contents/MacOS" "$contents/Resources" "$contents/Helpers"
     cp -f "$artifact" "$contents/MacOS/$binary"
+    cp -f "$artifact" "$contents/Helpers/$name-service"
     cp assets/OFL-VulcanCJK.txt assets/vulcan.icns "$contents/Resources/"
     sed "s/@VERSION@/$version/g" scripts/macos.Info.plist > "$contents/Info.plist"
+    # Seal the full app bundle rather than relying on the linker's executable-only signature.
+    if [[ "$(uname -s)" == Darwin ]]; then
+      /usr/bin/codesign --force --sign - "$contents/Helpers/$name-service"
+      /usr/bin/codesign --force --sign - "dist/$base/$app"
+    fi
     files+=("$app")
     ;;
   *) cp -f "$artifact" "dist/$base/"; files+=("$binary") ;;
@@ -79,7 +86,8 @@ esac
 archive_entries=()
 for file in "${files[@]}"; do archive_entries+=("$base/$file"); done
 if [[ "$archive" == tar.gz ]]; then
-  tar -czf "dist/$base.tar.gz" -C dist "${archive_entries[@]}"
+  # Keep macOS-specific AppleDouble metadata out of the portable archive.
+  COPYFILE_DISABLE=1 tar -czf "dist/$base.tar.gz" -C dist "${archive_entries[@]}"
 elif command -v zip >/dev/null; then
   (cd dist && zip -q -FS "$base.zip" "${archive_entries[@]}")
 else
@@ -87,6 +95,17 @@ else
   (cd "dist/$base" && powershell.exe -NoProfile -NonInteractive -Command "Compress-Archive -LiteralPath '$binary','README.md','pricing.example.json','OFL-VulcanCJK.txt' -DestinationPath '../$base.zip' -Force")
 fi
 printf '已打包：dist/%s.%s\n' "$base" "$archive"
+
+if [[ "$target" == *-apple-darwin && "$(uname -s)" == Darwin ]]; then
+  stage="$(mktemp -d "dist/.dmg-stage.XXXXXX")"
+  trap 'rm -rf -- "$stage"' EXIT
+  mkdir "$stage/image"
+  /usr/bin/ditto "dist/$base/$app" "$stage/image/$app"
+  ln -s /Applications "$stage/image/Applications"
+  /usr/bin/hdiutil create -volname "Vulcan Token Router" -srcfolder "$stage/image" -format UDZO "$stage/package.dmg"
+  mv -f "$stage/package.dmg" "dist/$base.dmg"
+  printf '已打包：dist/%s.dmg\n' "$base"
+fi
 
 if [[ "$deb" == yes ]]; then
   glibc="$(readelf --version-info --wide "$artifact" | sed -nE 's/^.*Name: GLIBC_([0-9]+(\.[0-9]+)+) +Flags:.*$/\1/p' | sort -V | tail -n 1)"
