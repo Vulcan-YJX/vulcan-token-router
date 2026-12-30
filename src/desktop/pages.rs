@@ -69,10 +69,65 @@ fn model_grid(available: f32) -> (usize, f32) {
     (columns, width)
 }
 
-const MODEL_CHECK_SIZE: f32 = 18.0;
+const COMPACT_CARD_GAP: f32 = 6.0;
+const COMPACT_CARD_MARGIN: i8 = 8;
 
-fn model_card_inset(width: f32) -> f32 {
-    (width * 0.06).clamp(4.0, 14.0)
+fn compact_model_grid(available: f32) -> (usize, f32) {
+    let available = available.max(0.0);
+    let columns =
+        (((available + COMPACT_CARD_GAP) / (172.0 + COMPACT_CARD_GAP)) as usize).clamp(1, 5);
+    (
+        columns,
+        (available - (columns - 1) as f32 * COMPACT_CARD_GAP) / columns as f32,
+    )
+}
+
+const MODEL_CHECK_SIZE: f32 = 15.0;
+const ROUTE_GLYPH_WIDTH: f32 = 31.0;
+const ROUTE_IDLE_HEADER: egui::Color32 = egui::Color32::from_gray(44);
+const ROUTE_IDLE_SURFACE: egui::Color32 = egui::Color32::from_gray(29);
+const ROUTE_IDLE_BORDER: egui::Color32 = egui::Color32::from_gray(54);
+const ROUTE_ORANGE_SURFACE: egui::Color32 = egui::Color32::from_rgb(70, 41, 29);
+
+fn model_card_ink(selected: bool) -> egui::Color32 {
+    if selected { super::CARD } else { INK }
+}
+
+fn card_inner_width(width: f32) -> f32 {
+    (width - 2.0 * (f32::from(COMPACT_CARD_MARGIN) + 1.0)).max(0.0)
+}
+
+fn model_card_frame(
+    ui: &mut Ui,
+    width: f32,
+    selected: bool,
+    contents: impl FnOnce(&mut Ui),
+) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 0.0),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            ui.set_width(width);
+            egui::Frame::new()
+                .inner_margin(COMPACT_CARD_MARGIN)
+                .corner_radius(12)
+                .fill(if selected {
+                    ROUTE_ORANGE_SURFACE
+                } else {
+                    ROUTE_IDLE_SURFACE
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if selected { ACTION } else { ROUTE_IDLE_BORDER },
+                ))
+                .show(ui, |ui| {
+                    ui.set_width(card_inner_width(width));
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    contents(ui);
+                });
+        },
+    )
+    .response
 }
 
 fn model_card_text(
@@ -81,12 +136,12 @@ fn model_card_text(
     model: &str,
     selected: bool,
 ) -> std::sync::Arc<egui::Galley> {
-    let font = egui::TextStyle::Button.resolve(ui.style());
-    let color = if selected { ACCENT } else { INK };
-    let mut job = egui::text::LayoutJob::simple_singleline(model.to_owned(), font, color);
-    job.wrap.max_width = (width - 2.0 * model_card_inset(width) - MODEL_CHECK_SIZE - 8.0).max(0.0);
+    let font = egui::FontId::monospace(13.0);
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(model.to_owned(), font, model_card_ink(selected));
+    job.wrap.max_width = (width - ROUTE_GLYPH_WIDTH - MODEL_CHECK_SIZE - 12.0).max(0.0);
     job.wrap.max_rows = 2;
-    job.wrap.break_anywhere = true;
+    job.wrap.break_anywhere = false;
     ui.painter().layout_job(job)
 }
 
@@ -102,70 +157,166 @@ fn model_card(
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), selected, model)
     });
     let painter = ui.painter();
-    let focused = response.hovered() || response.has_focus();
-    painter.rect(
-        rect,
-        8.0,
-        super::CARD.gamma_multiply(if selected {
-            1.35
-        } else if focused {
-            1.18
-        } else {
-            1.0
-        }),
-        egui::Stroke::new(
-            1.0,
-            if selected {
-                ACTION
-            } else if focused {
-                ACCENT
-            } else {
-                super::EDGE
-            },
-        ),
-        egui::StrokeKind::Inside,
-    );
-
-    let inset = model_card_inset(rect.width());
+    let face = if selected { ACTION } else { ROUTE_IDLE_HEADER };
+    let ink = model_card_ink(selected);
+    painter.rect_filled(rect, 8.0, face);
+    if response.hovered() || response.has_focus() {
+        painter.rect(
+            rect,
+            8.0,
+            egui::Color32::TRANSPARENT,
+            egui::Stroke::new(
+                if response.has_focus() { 2.0 } else { 1.0 },
+                if selected { ink } else { egui::Color32::GRAY },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
     let box_size = MODEL_CHECK_SIZE;
-    if rect.width() >= 2.0 * inset + box_size {
+    if rect.width() >= box_size + 6.0 {
         let check = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - inset - box_size / 2.0, rect.center().y),
+            egui::pos2(rect.right() - 6.0 - box_size / 2.0, rect.center().y),
             egui::Vec2::splat(box_size),
         );
         painter.rect(
             check,
             4.0,
-            if selected { ACTION } else { super::CARD },
-            egui::Stroke::new(1.0, if selected { ACTION } else { MUTED }),
+            if selected { ink } else { face },
+            egui::Stroke::new(1.0, ink),
             egui::StrokeKind::Inside,
         );
         if selected {
             let origin = check.min;
             painter.add(egui::Shape::line(
                 vec![
-                    origin + egui::vec2(4.5, 9.0),
-                    origin + egui::vec2(7.5, 12.0),
-                    origin + egui::vec2(13.5, 6.0),
+                    origin + egui::vec2(3.5, 7.5),
+                    origin + egui::vec2(6.0, 10.0),
+                    origin + egui::vec2(11.5, 4.5),
                 ],
-                egui::Stroke::new(2.0, super::CARD),
+                egui::Stroke::new(2.0, face),
             ));
         }
 
-        let text_left = rect.left() + inset;
+        if rect.width() >= ROUTE_GLYPH_WIDTH + MODEL_CHECK_SIZE + 6.0 {
+            let center = egui::pos2(rect.left() + 15.0, rect.center().y);
+            let points = [
+                center + egui::vec2(-5.0, 0.0),
+                center + egui::vec2(0.0, -4.0),
+                center + egui::vec2(0.0, 4.0),
+                center + egui::vec2(5.0, 0.0),
+            ];
+            for node in [points[1], points[2]] {
+                painter.line_segment([points[0], node], egui::Stroke::new(1.0, ink));
+                painter.line_segment([node, points[3]], egui::Stroke::new(1.0, ink));
+            }
+            for node in points {
+                painter.circle_filled(node, 1.5, ink);
+            }
+        }
+        let text_left = rect.left() + ROUTE_GLYPH_WIDTH;
         let text_rect = egui::Rect::from_min_max(
             egui::pos2(text_left, rect.top()),
-            egui::pos2(check.left() - 8.0, rect.bottom()),
+            egui::pos2(check.left() - 6.0, rect.bottom()),
         );
         if text_rect.width() > 0.0 {
             painter.with_clip_rect(text_rect).galley(
                 egui::pos2(text_left, rect.center().y - galley.size().y / 2.0),
                 galley,
-                if selected { ACCENT } else { INK },
+                ink,
             );
         }
     }
     response
+}
+
+fn model_control_widths(width: f32) -> (f32, f32) {
+    // DragValue can grow to fit the number. Reserve room for all ten digits plus padding.
+    let fields = (width - COMPACT_CARD_GAP).max(0.0);
+    let number_width = (fields * 0.5).max(82.0).min(fields);
+    (number_width, fields - number_width)
+}
+
+fn model_card_controls(
+    ui: &mut Ui,
+    width: f32,
+    maximum: u32,
+    limit: &mut u32,
+    effort: &mut String,
+) -> bool {
+    let options = [
+        ("low", "低"),
+        ("medium", "中"),
+        ("high", "高"),
+        ("", "沿用客户端"),
+    ];
+    let previous = effort.clone();
+    let selected_label = if previous.is_empty() {
+        "跟随"
+    } else {
+        options
+            .iter()
+            .find(|(value, _)| *value == previous)
+            .map_or(previous.as_str(), |(_, label)| *label)
+    };
+    let (number_width, effort_width) = model_control_widths(width);
+    let mut changed = false;
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = COMPACT_CARD_GAP;
+        ui.spacing_mut().button_padding = egui::vec2(3.0, 4.0);
+        ui.vertical(|ui| {
+            ui.set_width(number_width);
+            ui.label(RichText::new("输出 token").size(12.0).color(ACCENT));
+            changed = ui
+                .add_sized(
+                    [number_width, ui.spacing().interact_size.y],
+                    egui::DragValue::new(limit).range(1..=maximum),
+                )
+                .on_hover_text("总输出 token 上限；点击可输入精确值")
+                .changed();
+        });
+        ui.vertical_centered(|ui| {
+            ui.set_width(effort_width);
+            let label = ui.label(RichText::new("推理强度").size(12.0).color(ACCENT));
+            // Leave equal space at both ends so the arrow doesn't shift the centered value.
+            ui.spacing_mut().button_padding.x = 12.0;
+            let button = ui
+                .add(
+                    egui::Button::new(selected_label)
+                        .min_size(egui::vec2(effort_width, 0.0))
+                        .truncate(),
+                )
+                .labelled_by(label.id);
+            button.widget_info(|| {
+                let mut info = egui::WidgetInfo::new(egui::WidgetType::ComboBox);
+                info.enabled = ui.is_enabled();
+                info.current_text_value = Some(selected_label.to_owned());
+                info
+            });
+            let arrow = egui::pos2(button.rect.right() - 7.0, button.rect.center().y);
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    arrow + egui::vec2(-3.0, -1.5),
+                    arrow + egui::vec2(0.0, 1.5),
+                    arrow + egui::vec2(3.0, -1.5),
+                ],
+                egui::Stroke::new(1.0, ui.style().interact(&button).text_color()),
+            ));
+            egui::Popup::menu(&button)
+                .width(effort_width.max(90.0))
+                .layout(egui::Layout::top_down_justified(egui::Align::Center))
+                .show(|ui| {
+                    for (value, label) in options {
+                        ui.selectable_value(effort, value.to_owned(), label);
+                    }
+                });
+            button.on_hover_text(if effort.is_empty() {
+                "沿用客户端的推理强度"
+            } else {
+                "应用后将在新会话中生效"
+            });
+        });
+    });
+    changed || *effort != previous
 }
 
 fn discovered_models<'a>(models: &'a [String], search: &str) -> Vec<&'a str> {
@@ -269,6 +420,76 @@ fn action_button(text: &str) -> egui::Button<'_> {
 }
 fn primary(ui: &mut Ui, text: &str) -> bool {
     ui.add(action_button(text)).clicked()
+}
+
+/// Keep layout and hit testing fixed while the face lifts off (or sinks into) the base.
+fn apply_button(ui: &mut Ui, enabled: bool, label: &str, round: bool) -> bool {
+    let font = egui::FontId::proportional(if round { 22.0 } else { 15.0 });
+    let text = ui.painter().layout_no_wrap(label.into(), font, NAV);
+    let size = if round {
+        egui::Vec2::splat(ui.available_width().min(132.0))
+    } else {
+        egui::vec2(text.size().x + 32.0, 42.0)
+    };
+    ui.add_enabled_ui(enabled, |ui| {
+        let enabled = ui.is_enabled();
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        if ui.is_rect_visible(rect) && rect.width() > 12.0 {
+            let hover = ui.ctx().animate_bool_with_time(
+                response.id.with("lift"),
+                enabled && response.hovered(),
+                0.15,
+            );
+            let press = ui.ctx().animate_bool_with_time(
+                response.id.with("press"),
+                enabled && response.is_pointer_button_down_on(),
+                0.085,
+            );
+            let body = rect.shrink(3.0).with_max_y(rect.bottom() - 9.0);
+            let radius = if round { 255.0 } else { 10.0 };
+            let face = body.translate(egui::vec2(0.0, 2.0 - 2.0 * hover + 5.0 * press));
+            let colors = if enabled {
+                let hot = egui::Color32::from_rgb(255, 177, 107);
+                (
+                    egui::Color32::from_rgb(141, 55, 28),
+                    ACTION.lerp_to_gamma(hot, hover * 0.7),
+                    egui::Color32::from_rgb(255, 213, 168),
+                )
+            } else {
+                (NAV, ROUTE_IDLE_HEADER, ROUTE_IDLE_BORDER)
+            };
+            let painter = ui.painter();
+            painter.rect_filled(
+                body.translate(egui::vec2(0.0, 8.0)),
+                radius,
+                egui::Color32::from_black_alpha(105),
+            );
+            painter.rect_filled(body.translate(egui::vec2(0.0, 6.0)), radius, colors.0);
+            let edge = if response.has_focus() { INK } else { colors.2 };
+            painter.rect(
+                face,
+                radius,
+                colors.1,
+                egui::Stroke::new(if response.has_focus() { 2.0 } else { 1.0 }, edge),
+                egui::StrokeKind::Inside,
+            );
+            let glint_width = face.width() * if round { 0.32 } else { 0.74 };
+            let glint = egui::Rect::from_center_size(
+                egui::pos2(face.center().x, face.top() + if round { 14.0 } else { 4.0 }),
+                egui::vec2(glint_width, 2.0),
+            );
+            painter.rect_filled(glint, 2.0, colors.2.gamma_multiply(0.65 + hover * 0.35));
+            painter.galley_with_override_text_color(
+                face.center() - text.size() / 2.0,
+                text,
+                if enabled { NAV } else { MUTED },
+            );
+        }
+        response.clicked()
+    })
+    .inner
 }
 
 fn toggle(ui: &mut Ui, label: &str, on: bool, enabled: bool) -> bool {
@@ -447,18 +668,39 @@ impl Desktop {
                             name: d.name.trim().to_owned(),
                             base_url,
                             api_key,
+                            model_output_limits: next
+                                .actual(&d.id)
+                                .map(|u| {
+                                    u.model_output_limits
+                                        .iter()
+                                        .filter(|(id, _)| models.contains(id))
+                                        .map(|(id, limit)| (id.clone(), *limit))
+                                        .collect()
+                                })
+                                .unwrap_or_default(),
                             models,
                             default_model: (!d.default_model.trim().is_empty())
                                 .then(|| d.default_model.trim().to_owned()),
                             request_chat_usage: d.protocols[0] && d.request_chat_usage,
                             protocols,
                         };
+                        let sync = u
+                            .default_model
+                            .as_ref()
+                            .filter(|model| {
+                                cfg.actual(&u.id).and_then(|p| p.default_model.as_ref())
+                                    != Some(model)
+                            })
+                            .map(|model| (u.id.clone(), model.clone()));
                         if let Some(previous) = next.upstreams.iter_mut().find(|p| p.id == u.id) {
                             *previous = u;
                         } else {
                             next.upstreams.push(u);
                         }
-                        action = Some(Operation::Save(next));
+                        action = Some(match sync {
+                            Some(key) => Operation::SaveAndSync(next, key),
+                            None => Operation::Save(next),
+                        });
                     }
                     cancel = ui.button("取消").clicked();
                 });
@@ -556,19 +798,104 @@ impl Desktop {
         }
         self.selected_models
             .retain(|(id, model)| cfg.actual(id).is_some_and(|u| u.models.contains(model)));
+        let changed = self.launch_changed();
+        let mut apply = false;
         ui.horizontal_wrapped(|ui| {
             subtitle(ui, "模型卡片");
-            ui.label(format!("已选择 {} 个模型", self.selected_models.len()));
-            if ui.button("清空选择").clicked() {
+            ui.add(
+                TextEdit::singleline(&mut self.model_card_search)
+                    .desired_width(180.0)
+                    .hint_text("搜索模型 ID"),
+            );
+            ui.label(RichText::new(format!("已选 {}", self.selected_models.len())).color(ACCENT));
+            if ui
+                .add_enabled(!self.selected_models.is_empty(), egui::Button::new("清空"))
+                .clicked()
+            {
                 self.selected_models.clear();
             }
+            apply = apply_button(
+                ui,
+                !self.selected_clients.is_empty() && !self.selected_models.is_empty(),
+                "一键应用",
+                false,
+            );
+            if changed {
+                ui.label(RichText::new("有更改尚未应用").small().color(ACTION));
+            }
         });
-        ui.add(TextEdit::singleline(&mut self.model_card_search).hint_text("搜索模型 ID"));
-        outline(
-            ui,
-            "点击卡片多选，再到「客户端接入」勾选客户端并一键启动。每个客户端只接入协议兼容的已选模型。",
-        );
-        let (columns, width) = model_grid(ui.available_width());
+        let previous_default = self.default_model.clone();
+        if self
+            .default_model
+            .as_ref()
+            .is_some_and(|key| !self.selected_models.contains(key))
+        {
+            self.default_model = None;
+        }
+        let mut retry_prices = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("默认模型");
+            let label = self
+                .default_model
+                .as_ref()
+                .and_then(|(id, model)| cfg.actual(id).map(|u| format!("{model} · {}", u.name)))
+                .unwrap_or_else(|| "自动（按客户端匹配）".into());
+            ui.add_enabled_ui(!self.selected_models.is_empty(), |ui| {
+                ComboBox::from_id_salt("route-default-model")
+                    .selected_text(label)
+                    .width(230.0)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.default_model, None, "自动（按客户端匹配）");
+                        for upstream in &cfg.upstreams {
+                            for model in discovered_models(&upstream.models, "") {
+                                let key = (upstream.id.clone(), model.to_owned());
+                                if self.selected_models.contains(&key) {
+                                    ui.selectable_value(
+                                        &mut self.default_model,
+                                        Some(key),
+                                        format!("{model} · {}", upstream.name),
+                                    );
+                                }
+                            }
+                        }
+                    });
+            });
+            if let Some((id, model)) = self.default_model.as_ref() {
+                let priced = self
+                    .pricing
+                    .as_ref()
+                    .is_some_and(|p| p.error.is_none() && p.current_price(id, model));
+                ui.label(
+                    RichText::new(if priced {
+                        "已有有效报价"
+                    } else {
+                        "缺少有效报价"
+                    })
+                    .small()
+                    .color(if priced { MUTED } else { WARN }),
+                );
+                retry_prices = ui
+                    .button("同步价格")
+                    .on_hover_text("缺价时查询这个上游的全部模型报价")
+                    .clicked();
+            }
+        });
+        if self.selected_clients.is_empty() {
+            outline(ui, "请先在「客户端接入」勾选客户端，再应用模型设置。");
+        } else {
+            let clients = Client::ALL
+                .into_iter()
+                .filter(|c| self.selected_clients.contains(c))
+                .map(client_name)
+                .collect::<Vec<_>>()
+                .join("、");
+            outline(
+                ui,
+                &format!("应用目标：{clients}。应用后请新建会话，已有会话不会更新。"),
+            );
+        }
+        let (columns, width) = compact_model_grid(ui.available_width());
+        let inner_width = card_inner_width(width);
         let mut has_matches = false;
         for upstream in cfg.upstreams.iter().filter(|u| !u.models.is_empty()) {
             let models = discovered_models(&upstream.models, &self.model_card_search);
@@ -584,10 +911,16 @@ impl Desktop {
                 .map(wire_name)
                 .collect::<Vec<_>>()
                 .join(" / ");
-            subtitle(ui, &format!("{} · {} 个模型", upstream.name, models.len()));
-            ui.label(RichText::new(&protocols).color(MUTED));
+            ui.horizontal_wrapped(|ui| {
+                subtitle(ui, &upstream.name);
+                ui.label(
+                    RichText::new(format!("{} 个模型 · {protocols}", models.len()))
+                        .small()
+                        .color(MUTED),
+                );
+            });
             ui.scope(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(MODEL_CARD_GAP, MODEL_CARD_GAP);
+                ui.spacing_mut().item_spacing = egui::vec2(COMPACT_CARD_GAP, COMPACT_CARD_GAP);
                 for row in models.chunks(columns) {
                     let cards: Vec<_> = row
                         .iter()
@@ -598,27 +931,56 @@ impl Desktop {
                                 model,
                                 key,
                                 selected,
-                                model_card_text(ui, width, model, selected),
+                                model_card_text(ui, inner_width, model, selected),
                             )
                         })
                         .collect();
                     let height = cards
                         .iter()
-                        .map(|(_, _, _, text)| text.size().y + 20.0)
-                        .fold(48.0_f32, f32::max);
-                    ui.horizontal(|ui| {
+                        .map(|(_, _, _, text)| text.size().y + 12.0)
+                        .fold(36.0_f32, f32::max);
+                    ui.horizontal_top(|ui| {
                         for (model, key, selected, text) in cards {
                             ui.push_id((&upstream.id, model), |ui| {
-                                if model_card(ui, egui::vec2(width, height), model, selected, text)
+                                model_card_frame(ui, width, selected, |ui| {
+                                    if model_card(
+                                        ui,
+                                        egui::vec2(inner_width, height),
+                                        model,
+                                        selected,
+                                        text,
+                                    )
                                     .on_hover_text(format!("{model}\n{protocols}"))
                                     .clicked()
-                                {
-                                    if selected {
-                                        self.selected_models.remove(&key);
-                                    } else {
-                                        self.selected_models.insert(key);
+                                        && !self.selected_models.remove(&key)
+                                    {
+                                        self.selected_models.insert(key.clone());
                                     }
-                                }
+                                    ui.add_space(4.0);
+                                    let default_limit = upstream.default_output_limit(model);
+                                    let maximum = upstream.output_limit(model);
+                                    let edit = self.model_reasoning.iter().find(|r| r.key == key);
+                                    let mut limit =
+                                        edit.map_or(default_limit, |r| r.limit).clamp(1, maximum);
+                                    let mut effort =
+                                        edit.map_or_else(|| "high".into(), |r| r.effort.clone());
+                                    if model_card_controls(
+                                        ui,
+                                        inner_width,
+                                        maximum,
+                                        &mut limit,
+                                        &mut effort,
+                                    ) {
+                                        self.model_reasoning.retain(|r| r.key != key);
+                                        if limit != default_limit || effort != "high" {
+                                            self.model_reasoning.push(super::api::ModelReasoning {
+                                                key,
+                                                limit,
+                                                effort,
+                                            });
+                                        }
+                                    }
+                                });
                             });
                         }
                     });
@@ -628,56 +990,61 @@ impl Desktop {
         if !has_matches {
             outline(ui, "没有匹配的模型，请更换搜索词。");
         }
-        None
+        if self
+            .default_model
+            .as_ref()
+            .is_some_and(|key| !self.selected_models.contains(key))
+        {
+            self.default_model = None;
+        }
+        if apply {
+            Some(self.start_selected_clients())
+        } else if retry_prices || self.default_model != previous_default {
+            self.default_model.clone().map(Operation::SyncPrices)
+        } else {
+            None
+        }
     }
 
-    pub(super) fn clients_page(&mut self, ui: &mut Ui) -> Option<Operation> {
-        let enabled = !self.selected_clients.is_empty() && !self.selected_models.is_empty();
-        let changed = self.selected_models != self.preferences.launch.models
+    fn launch_changed(&self) -> bool {
+        self.selected_models != self.preferences.launch.models
+            || self.default_model != self.preferences.launch.default_model
+            || self.model_reasoning != self.preferences.launch.reasoning
             || self.selected_clients.len() != self.preferences.launch.clients.len()
             || self
                 .preferences
                 .launch
                 .clients
                 .iter()
-                .any(|(client, _)| !self.selected_clients.contains(client));
+                .any(|(client, _)| !self.selected_clients.contains(client))
+    }
+
+    fn start_selected_clients(&self) -> Operation {
+        Operation::StartClients(super::preferences::LaunchProfile {
+            clients: Client::ALL
+                .into_iter()
+                .filter(|c| *c != Client::Generic && self.selected_clients.contains(c))
+                .map(|c| (c, None))
+                .collect(),
+            models: self.selected_models.clone(),
+            reasoning: self.model_reasoning.clone(),
+            default_model: self.default_model.clone(),
+        })
+    }
+
+    pub(super) fn clients_page(&mut self, ui: &mut Ui) -> Option<Operation> {
+        let enabled = !self.selected_clients.is_empty() && !self.selected_models.is_empty();
+        let changed = self.launch_changed();
         let label = match (self.applied_launch, changed) {
             (true, true) => "重新启动",
-            (true, false) => "已启动",
+            (true, false) => "重新应用",
             _ => "一键启动",
         };
         let mut start = false;
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
-            let (rect, response) = ui.allocate_exact_size(
-                egui::Vec2::splat(ui.available_width().min(132.0)),
-                egui::Sense::click(),
-            );
-            let fill = if !enabled || !ui.is_enabled() {
-                NAV
-            } else if response.hovered() {
-                ACCENT
-            } else {
-                ACTION
-            };
-            ui.painter().circle(
-                rect.center(),
-                (rect.width() / 2.0 - 2.0).max(0.0),
-                fill,
-                egui::Stroke::new(1.0, ACTION),
-            );
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                label,
-                egui::FontId::proportional(22.0),
-                if enabled && ui.is_enabled() {
-                    INK
-                } else {
-                    MUTED
-                },
-            );
-            start = enabled && response.clicked();
+            start = apply_button(ui, enabled, label, true);
+            ui.add_space(3.0);
             ui.label(format!("已选择 {} 个客户端", self.selected_clients.len()));
         });
         ui.add_space(12.0);
@@ -735,14 +1102,7 @@ impl Desktop {
             });
         }
         if start {
-            return Some(Operation::StartClients(
-                clients
-                    .into_iter()
-                    .filter(|c| self.selected_clients.contains(c))
-                    .map(|c| (c, None))
-                    .collect(),
-                self.selected_models.clone(),
-            ));
+            return Some(self.start_selected_clients());
         }
         if !self.show_client_details {
             return None;
@@ -777,9 +1137,9 @@ impl Desktop {
                             Health::Applied => {
                                 "已写入客户端配置。取消勾选不会撤销此前的接入；如需撤销，请恢复原配置。"
                             }
-                            Health::Partial => "接入配置尚未完整应用，请先恢复原配置。",
+                            Health::Partial => "接入配置尚未完整应用，可以一键启动自动补齐。",
                             Health::Conflict => {
-                                "客户端配置已被外部修改。请先停止其他配置工具，解决冲突后再试；程序不会强制覆盖。"
+                                "配置已被外部修改。一键启动会尝试备份并合并外部改动，再应用 Vulcan 配置。"
                             }
                         },
                     );
@@ -1415,6 +1775,145 @@ mod tests {
     }
 
     #[test]
+    fn compact_model_grid_fits_up_to_five_columns() {
+        for (available, expected) in [
+            (160.0, 1),
+            (349.0, 1),
+            (350.0, 2),
+            (528.0, 3),
+            (706.0, 4),
+            (884.0, 5),
+            (1200.0, 5),
+        ] {
+            let (columns, width) = compact_model_grid(available);
+            assert_eq!(columns, expected);
+            assert!(
+                (columns as f32 * width + (columns - 1) as f32 * COMPACT_CARD_GAP - available)
+                    .abs()
+                    < 0.01
+            );
+        }
+    }
+
+    #[test]
+    fn route_cards_render_within_columns() {
+        for available in [172.0, 350.0, 568.0, 706.0, 884.0, 888.0, 1200.0] {
+            let ctx = egui::Context::default();
+            super::super::fonts::install(&ctx);
+            super::super::install_theme(&ctx);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(available, 160.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let (columns, width) = compact_model_grid(ui.available_width());
+                        let inner = card_inner_width(width);
+                        ui.spacing_mut().item_spacing = egui::Vec2::splat(COMPACT_CARD_GAP);
+                        ui.horizontal_top(|ui| {
+                            for i in 0..columns {
+                                let selected = i % 2 == 0;
+                                let model = [
+                                    "baidu-gpt-6.3-astra",
+                                    "vendor/very-long-name-0123456789",
+                                    "glm-5.3-flash",
+                                    "vendor/model",
+                                    "测试模型",
+                                ][i];
+                                let text = model_card_text(ui, inner, model, selected);
+                                let mut limit = if selected { 1_000_000 } else { u32::MAX };
+                                let mut effort =
+                                    ["high", "", "low", "medium", "high"][i].to_owned();
+                                ui.push_id(model, |ui| {
+                                    let card = model_card_frame(ui, width, selected, |ui| {
+                                        let header = model_card(
+                                            ui,
+                                            egui::vec2(inner, 42.0),
+                                            model,
+                                            selected,
+                                            text,
+                                        );
+                                        ui.add_space(4.0);
+                                        assert!(ui.next_widget_position().y > header.rect.bottom());
+                                        model_card_controls(
+                                            ui,
+                                            inner,
+                                            u32::MAX,
+                                            &mut limit,
+                                            &mut effort,
+                                        );
+                                    });
+                                    let left = i as f32 * (width + COMPACT_CARD_GAP);
+                                    assert!((card.rect.left() - left).abs() < 0.5);
+                                    assert!((card.rect.width() - width).abs() < 0.5);
+                                    assert!(card.rect.right() <= available + 0.5);
+                                    assert!(card.rect.bottom() <= 160.0);
+                                });
+                            }
+                        });
+                    });
+            });
+            let (columns, width) = compact_model_grid(available);
+            let (_, effort_width) = model_control_widths(card_inner_width(width));
+            let first_effort_center =
+                width - f32::from(COMPACT_CARD_MARGIN) - 1.0 - effort_width / 2.0;
+            let mut controls = 0;
+            let mut effort_texts = 0;
+            let mut highlighted_frames = 0;
+            let mut neutral_frames = 0;
+            for shape in &output.shapes {
+                if let egui::Shape::Rect(rect) = &shape.shape {
+                    if rect.fill == ROUTE_ORANGE_SURFACE {
+                        assert_eq!(rect.stroke.color, ACTION);
+                        highlighted_frames += 1;
+                    } else if rect.fill == ROUTE_IDLE_SURFACE {
+                        assert_eq!(rect.stroke.color, ROUTE_IDLE_BORDER);
+                        neutral_frames += 1;
+                    }
+                }
+                if let egui::Shape::Text(t) = &shape.shape
+                    && matches!(
+                        t.galley.text(),
+                        "输出 token"
+                            | "推理强度"
+                            | "跟随"
+                            | "高"
+                            | "中"
+                            | "低"
+                            | "4294967295"
+                            | "1000000"
+                    )
+                {
+                    assert_eq!(t.galley.rows.len(), 1);
+                    assert!(
+                        !t.galley.elided,
+                        "{} was clipped at {available}",
+                        t.galley.text()
+                    );
+                    controls += 1;
+                    if matches!(t.galley.text(), "推理强度" | "跟随" | "高" | "中" | "低")
+                    {
+                        let center = t.pos.x + t.galley.rect.center().x;
+                        let expected = first_effort_center
+                            + (effort_texts / 2) as f32 * (width + COMPACT_CARD_GAP);
+                        assert!((center - expected).abs() <= 1.0, "{center} vs {expected}");
+                        effort_texts += 1;
+                    }
+                }
+            }
+            assert_eq!(controls, 4 * columns);
+            assert_eq!(effort_texts, 2 * columns);
+            assert_eq!(highlighted_frames, columns.div_ceil(2));
+            assert_eq!(neutral_frames, columns / 2);
+        }
+    }
+
+    #[test]
     fn batch_routes_append_only_selected_unrouted_models_with_unique_aliases() {
         let long_name = "测试".repeat(26);
         let mut cfg: Settings = serde_json::from_value(json!({"upstreams":[
@@ -1431,6 +1930,8 @@ mod tests {
             alias: String::new(),
             display_name: String::new(),
             model: String::new(),
+            max_output_tokens: None,
+            reasoning_effort: None,
         };
         let upstream = &cfg.upstreams[0];
         let selected = upstream.models[..4].iter().cloned().collect();

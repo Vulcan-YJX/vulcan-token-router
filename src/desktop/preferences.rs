@@ -18,8 +18,12 @@ pub(super) struct Preferences {
 pub(super) struct LaunchProfile {
     pub clients: Vec<(crate::config::Client, Option<super::api::ClientDraft>)>,
     pub models: super::api::ModelSelection,
+    pub default_model: Option<super::api::ModelKey>,
+    pub reasoning: Vec<super::api::ModelReasoning>,
 }
 
+// On macOS closing the window hides the app by default.
+#[allow(clippy::derivable_impls)]
 impl Default for Preferences {
     fn default() -> Self {
         Self {
@@ -59,6 +63,7 @@ mod tests {
         let mut prefs = Preferences::load(&dir)?;
         assert!(prefs.launch.clients.is_empty());
         assert!(prefs.launch.models.is_empty());
+        assert!(prefs.launch.default_model.is_none());
         prefs.launch.clients = vec![(
             crate::config::Client::Codex,
             Some(("custom/config.toml".into(), "model-alias".into())),
@@ -67,11 +72,22 @@ mod tests {
             .launch
             .models
             .insert(("upstream".into(), "model".into()));
+        prefs.launch.default_model = Some(("upstream".into(), "model".into()));
+        prefs
+            .launch
+            .reasoning
+            .push(super::super::api::ModelReasoning {
+                key: ("upstream".into(), "model".into()),
+                limit: 32000,
+                effort: "low".into(),
+            });
         prefs.save(&dir)?;
         let saved = Preferences::load(&dir)?;
         assert!(saved.close_to_tray);
         assert_eq!(saved.launch.clients, prefs.launch.clients);
         assert_eq!(saved.launch.models, prefs.launch.models);
+        assert_eq!(saved.launch.default_model, prefs.launch.default_model);
+        assert_eq!(saved.launch.reasoning, prefs.launch.reasoning);
         Ok(())
     }
 

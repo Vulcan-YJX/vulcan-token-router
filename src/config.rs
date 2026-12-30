@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use reqwest::{Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, io::Write, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::Write,
+    path::Path,
+};
 use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,10 +72,23 @@ pub struct Upstream {
     pub request_chat_usage: bool,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_output_limits: BTreeMap<String, u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
 }
 impl Upstream {
+    pub fn output_limit(&self, model: &str) -> u32 {
+        self.model_output_limits
+            .get(model)
+            .copied()
+            .filter(|&n| n > 0)
+            .unwrap_or(u32::MAX)
+    }
+    pub fn default_output_limit(&self, model: &str) -> u32 {
+        self.output_limit(model).min(1_000_000)
+    }
+
     pub fn base(&self) -> Result<Url> {
         let mut url = Url::parse(&self.base_url).context("上游 Base URL 无效")?;
         ensure!(
@@ -95,7 +113,7 @@ impl Upstream {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Route {
     pub client: Client,
     pub alias: String,
@@ -103,6 +121,10 @@ pub struct Route {
     pub upstream: String,
     pub model: String,
     pub wire: Wire,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -177,6 +199,20 @@ impl Settings {
         }
         let mut aliases = HashSet::new();
         for r in &self.routes {
+            ensure!(
+                r.max_output_tokens != Some(0),
+                "路由 {} 的输出 token 上限必须大于 0",
+                r.alias
+            );
+            ensure!(
+                r.reasoning_effort.as_deref().is_none_or(|effort| {
+                    !effort.is_empty()
+                        && effort.len() <= 32
+                        && effort.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                }),
+                "路由 {} 的推理强度无效",
+                r.alias
+            );
             let u = self
                 .actual(&r.upstream)
                 .ok_or_else(|| anyhow!("别名 {} 引用了不存在的上游", r.alias))?;
@@ -306,6 +342,7 @@ mod tests {
             protocols: vec![Wire::Chat],
             request_chat_usage: false,
             models: vec![],
+            model_output_limits: Default::default(),
             default_model: None,
         };
         assert_eq!(

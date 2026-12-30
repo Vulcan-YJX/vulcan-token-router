@@ -1,6 +1,7 @@
 //! `pricing.json` is the source of truth. The running proxy uses an immutable
 //! snapshot per request and only swaps snapshots after a full, valid reload.
 use anyhow::{Context, Result, ensure};
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -9,7 +10,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{billing::Price, config};
+use crate::{
+    billing::{self, Price},
+    config,
+};
 
 pub const FILE: &str = "pricing.json";
 const MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -35,8 +39,19 @@ impl Document {
         Ok(())
     }
     fn read(path: &Path) -> Result<Self> {
-        let kind = std::fs::metadata(path).context("无法读取计价文件")?;
-        ensure!(kind.is_file(), "计价路径必须是普通文件");
+        Ok(Self::read_version(path, false)?.0)
+    }
+    fn read_version(path: &Path, for_update: bool) -> Result<(Self, Vec<u8>)> {
+        let metadata = if for_update {
+            std::fs::symlink_metadata(path)
+        } else {
+            std::fs::metadata(path)
+        }
+        .context("无法读取计价文件")?;
+        ensure!(
+            metadata.is_file(),
+            "计价路径必须是普通文件，自动导入不支持符号链接"
+        );
         let file = File::open(path).context("无法读取计价文件")?;
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1).read_to_end(&mut bytes)?;
@@ -45,8 +60,33 @@ impl Document {
             serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
                 .context("计价 JSON 格式错误")?;
         doc.validate()?;
-        Ok(doc)
+        Ok((doc, bytes))
     }
+}
+
+/// Only import an explicitly denominated, complete token price; missing cache
+/// rates, ambiguous units and prices requiring rounding must not affect billing.
+pub fn model_price(upstream: &str, model: &str, metadata: &Value) -> Option<Price> {
+    if metadata.get("unit")?.as_str()? != "per_million_tokens" {
+        return None;
+    }
+    let text = |key| metadata.get(key)?.as_str().map(str::to_owned);
+    let rule = Price {
+        upstream: upstream.into(),
+        model: model.into(),
+        label: "上游模型列表".into(),
+        currency: text("currency")?,
+        input: text("input")?,
+        output: text("output")?,
+        cache_read: text("cache_read")?,
+        cache_write: text("cache_write")?,
+        from: None,
+        until: None,
+        daily: None,
+        priority: 0,
+    };
+    rule.validate().ok()?;
+    Some(rule)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -79,13 +119,57 @@ impl Pricing {
         Ok(state)
     }
     pub fn reload(&mut self) {
+        let _ = self.reload_checked();
+    }
+
+    pub fn reload_checked(&mut self) -> Result<()> {
         match Document::read(&self.path) {
             Ok(doc) => {
                 self.rules = doc.rules;
                 self.error = None;
+                Ok(())
             }
-            Err(e) => self.error = Some(format!("{e:#}")),
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                Err(e)
+            }
         }
+    }
+
+    pub fn import_missing(&mut self, candidates: Vec<Price>) -> Result<usize> {
+        let (mut doc, original) = Document::read_version(&self.path, true)?;
+        let existing: std::collections::HashSet<_> = doc
+            .rules
+            .iter()
+            .map(|r| (r.upstream.clone(), r.model.clone()))
+            .collect();
+        let old_count = doc.rules.len();
+        let mut seen = existing;
+        doc.rules.extend(
+            candidates
+                .into_iter()
+                .filter(|p| seen.insert((p.upstream.clone(), p.model.clone()))),
+        );
+        let added = doc.rules.len() - old_count;
+        if added != 0 {
+            doc.validate()?;
+            ensure!(
+                serde_json::to_vec_pretty(&doc)?.len() < MAX_BYTES as usize,
+                "计价文件超过 4 MiB"
+            );
+            ensure!(
+                Document::read_version(&self.path, true)?.1 == original,
+                "计价文件已变更，请重试"
+            );
+            config::save(&self.path, &doc).context("无法保存计价文件")?;
+        }
+        self.rules = doc.rules;
+        self.error = None;
+        Ok(added)
+    }
+
+    pub fn current_price(&self, upstream: &str, model: &str) -> bool {
+        billing::select(&self.rules, upstream, model, Utc::now()).is_some()
     }
 }
 
@@ -123,5 +207,29 @@ mod tests {
             pricing.rules.is_empty(),
             "existing file must win over legacy rules"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_can_follow_symlinks_but_auto_import_cannot_replace_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let target = dir.path().join("manual.json");
+        std::fs::write(&target, r#"{"rules":[]}"#).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut pricing = Pricing::initialize(path.clone(), None).unwrap();
+        assert!(pricing.error.is_none());
+        let quote = model_price(
+            "u",
+            "m",
+            &json!({
+                "unit":"per_million_tokens", "currency":"USD", "input":"2",
+                "output":"3", "cache_read":"0", "cache_write":"0"
+            }),
+        )
+        .unwrap();
+        assert!(pricing.import_missing(vec![quote]).is_err());
+        assert_eq!(std::fs::read_link(path).unwrap(), target);
+        assert_eq!(std::fs::read_to_string(target).unwrap(), r#"{"rules":[]}"#);
     }
 }

@@ -4,7 +4,11 @@ use super::{
 use crate::config::{Client, Route};
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
 use toml_edit::{
     DocumentMut, InlineTable, Item, Table, TableLike, value,
     visit::{self, Visit},
@@ -12,7 +16,44 @@ use toml_edit::{
 
 pub(super) const CATALOG_FILE: &str = "vulcan-router-models.json";
 const PROVIDER_ID: &str = "vulcan-router";
-const ROUTING_FIELDS: [&str; 3] = ["model", "model_provider", "model_catalog_json"];
+const EFFORT_FIELD: &str = "model_reasoning_effort";
+const ROUTING_FIELDS: [&str; 4] = [
+    "model",
+    "model_provider",
+    "model_catalog_json",
+    EFFORT_FIELD,
+];
+
+// Arbitrary upstream values are valid in routes, but not necessarily in Codex's schema.
+pub(super) fn reasoning_level(route: &Route) -> Option<&str> {
+    route.reasoning_effort.as_deref().filter(|level| {
+        matches!(
+            *level,
+            "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+        )
+    })
+}
+
+pub(super) fn selection(text: &str) -> Option<(String, &str, &str)> {
+    let doc = toml_edit::Document::parse(text).ok()?;
+    let model = doc.get("model")?;
+    let span = model.span()?;
+    Some((
+        model.as_str()?.to_owned(),
+        text.get(..span.start)?,
+        text.get(span.end..)?,
+    ))
+}
+
+pub(super) fn picker_change(edit: &Edit, current: &str) -> bool {
+    // Compare bytes outside the value, including comments and formatting.
+    let Some((alias, prefix, suffix)) = selection(current) else {
+        return false;
+    };
+    edit.codex_models.contains(&alias)
+        && selection(&edit.after)
+            .is_some_and(|(_, before, after)| before == prefix && after == suffix)
+}
 
 fn parse_config(text: &str) -> Result<DocumentMut> {
     text.trim_start_matches('\u{feff}')
@@ -29,14 +70,18 @@ pub(super) fn configure(
 ) -> Result<String> {
     let mut doc = parse_config(input.unwrap_or_default())?;
     let root = doc.as_table_mut();
-    for (field, text) in [
+    let fields = [
         ("model", selected.alias.as_str()),
         ("model_provider", PROVIDER_ID),
         (
             "model_catalog_json",
             catalog.to_str().context("模型目录路径不是 UTF-8")?,
         ),
-    ] {
+    ];
+    for (field, text) in fields
+        .into_iter()
+        .chain(reasoning_level(selected).map(|level| (EFFORT_FIELD, level)))
+    {
         if let Some(old) = root.get_mut(field) {
             let old = old
                 .as_value_mut()
@@ -127,19 +172,20 @@ fn merge_restore(edit: &Edit, now: &Snapshot) -> Result<String> {
     // current values are external edits, so do not repopulate them from an old snapshot.
     let mut changed = false;
     for field in ROUTING_FIELDS {
+        let applied = after.get(field).and_then(Item::as_str);
+        if applied.is_none() || applied == before.get(field).and_then(Item::as_str) {
+            continue;
+        }
         let Some(current_value) = current.get(field) else {
             continue;
         };
         let current_text = current_value
             .as_str()
             .with_context(|| format!("Codex 的 {field} 必须为字符串"))?;
-        if Some(current_text) != after.get(field).and_then(Item::as_str) {
+        if Some(current_text) != applied {
             continue;
         }
         if let Some(old) = before.get(field) {
-            if old.as_str() == Some(current_text) {
-                continue;
-            }
             let mut restored = old.clone();
             if let (Some(v), Some(existing)) = (restored.as_value_mut(), current_value.as_value()) {
                 *v.decor_mut() = existing.decor().clone();
@@ -208,6 +254,13 @@ struct RecoveryBackup<'a> {
 
 pub(in crate::desktop) fn preserve_changes_and_disable(dir: &Path) -> Result<()> {
     let _lock = locked(dir)?;
+    preserve_changes_and_disable_locked(dir, |_| Ok(()))
+}
+
+pub(super) fn preserve_changes_and_disable_locked(
+    dir: &Path,
+    preflight: impl FnOnce(&[(PathBuf, Option<Snapshot>)]) -> Result<()>,
+) -> Result<()> {
     let record = journal_path(dir, Client::Codex);
     let journal = load_journal(&record)?.context("没有可恢复的 Codex 接入备份")?;
     let [config, catalog] = journal.files.as_slice() else {
@@ -243,6 +296,11 @@ pub(in crate::desktop) fn preserve_changes_and_disable(dir: &Path) -> Result<()>
             })
             .transpose()?
     };
+    preflight(&[
+        (config.path.clone(), restored_config.clone()),
+        (catalog.path.clone(), None),
+    ])
+    .context("无法安全合并外部改动，未覆盖现有配置")?;
     let save_backup = || -> Result<()> {
         let mut backup = tempfile::Builder::new()
             .prefix("client-switch-codex-recovery-")

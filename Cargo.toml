@@ -1,6 +1,6 @@
 [package]
 name = "vulcan-token-router"
-version = "0.1.10"
+version = "0.1.19"
 edition = "2024"
 rust-version = "1.91"
 description = "Local AI API router with per-client model aliases and usage accounting"

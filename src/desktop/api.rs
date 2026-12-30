@@ -102,14 +102,23 @@ pub(super) struct UsageRow {
     pub cost_pico: Option<String>,
 }
 
-use super::{pages::batch_routes, snippets::client_name, takeover};
+use super::{pages::batch_routes, preferences::LaunchProfile, snippets::client_name, takeover};
 
-pub(super) type ModelSelection = HashSet<(String, String)>;
+pub(super) type ModelKey = (String, String);
+pub(super) type ModelSelection = HashSet<ModelKey>;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
+pub(super) struct ModelReasoning {
+    pub key: ModelKey,
+    pub limit: u32,
+    pub effort: String,
+}
 
 fn plan_selected_routes(
     settings: &mut Settings,
     client: Client,
     selected: &ModelSelection,
+    reasoning: &[ModelReasoning],
 ) -> Result<Vec<Route>> {
     let mut routes = Vec::new();
     for upstream in settings.upstreams.clone() {
@@ -147,6 +156,8 @@ fn plan_selected_routes(
                 model: String::new(),
                 alias: String::new(),
                 display_name: String::new(),
+                max_output_tokens: None,
+                reasoning_effort: None,
             };
             let added = batch_routes(settings, &template, &upstream, &missing);
             settings.routes.extend(added.iter().cloned());
@@ -154,21 +165,66 @@ fn plan_selected_routes(
         }
     }
     ensure!(!routes.is_empty(), "所选模型没有与该客户端兼容的可用路由");
+    for route in &mut routes {
+        let upstream = settings.actual(&route.upstream).expect("selected upstream");
+        let custom = reasoning
+            .iter()
+            .find(|r| r.key.0 == route.upstream && r.key.1 == route.model);
+        route.max_output_tokens = Some(custom.map_or_else(
+            || upstream.default_output_limit(&route.model),
+            |r| r.limit.clamp(1, upstream.output_limit(&route.model)),
+        ));
+        route.reasoning_effort = custom.map_or_else(
+            || Some("high".into()),
+            |r| (!r.effort.is_empty()).then(|| r.effort.clone()),
+        );
+        *settings
+            .routes
+            .iter_mut()
+            .find(|r| r.client == route.client && r.alias == route.alias)
+            .expect("planned route") = route.clone();
+    }
     settings.validate()?;
     Ok(routes)
+}
+
+fn preferred_route<'a>(
+    settings: &Settings,
+    routes: &'a [Route],
+    default_model: Option<&ModelKey>,
+    current: Option<&str>,
+) -> Option<&'a Route> {
+    default_model
+        .and_then(|(upstream, model)| {
+            routes
+                .iter()
+                .find(|r| r.upstream == *upstream && r.model == *model)
+        })
+        .or_else(|| {
+            routes.iter().find(|r| {
+                settings
+                    .actual(&r.upstream)
+                    .and_then(|u| u.default_model.as_deref())
+                    == Some(r.model.as_str())
+            })
+        })
+        .or_else(|| current.and_then(|alias| routes.iter().find(|r| r.alias == alias)))
+        .or_else(|| routes.first())
 }
 
 pub(super) type ClientDraft = (String, String);
 
 pub(super) enum Operation {
     ClientStatus(Client),
-    StartClients(Vec<(Client, Option<ClientDraft>)>, ModelSelection),
+    StartClients(LaunchProfile),
     ResolveCodexConflict,
     RestoreClient(Client),
     Start(Filter),
     Dashboard,
     Usage(Filter),
     Save(Settings),
+    SaveAndSync(Settings, ModelKey),
+    SyncPrices(ModelKey),
     Fetch(Settings, String),
     Pricing(bool),
     Autostart(bool),
@@ -185,7 +241,15 @@ pub(super) enum Done {
     Dashboard(Dashboard, Option<String>),
     Usage(Usage, Filter),
     Pricing(Pricing, bool),
+    PricesSynced(Option<Dashboard>, ModelKey, Result<PriceSync>),
     Stopped,
+}
+#[derive(Deserialize)]
+pub(super) struct PriceSync {
+    pub added: usize,
+    pub queried: bool,
+    pub priced: bool,
+    pub pricing: Pricing,
 }
 struct Api {
     http: reqwest::Client,
@@ -236,6 +300,13 @@ impl Api {
         self.send(self.request(if reload { Method::POST } else { Method::GET }, "pricing"))
             .await
     }
+    async fn sync_prices(&self, (id, model): &ModelKey) -> Result<PriceSync> {
+        self.send(
+            self.request(Method::POST, "pricing/sync")
+                .json(&json!({"id":id,"model":model})),
+        )
+        .await
+    }
     async fn usage(&self, filter: &Filter) -> Result<Usage> {
         ensure!(filter.start <= filter.end, "开始日期不能晚于结束日期");
         let end = filter.end.succ_opt().context("结束日期超出范围")?;
@@ -262,71 +333,67 @@ impl Api {
 
 pub(super) async fn perform(op: Operation, port: u16, dir: PathBuf) -> Result<Done> {
     let op = match op {
-        Operation::StartClients(clients, selected) => {
+        Operation::StartClients(LaunchProfile {
+            clients,
+            models,
+            reasoning,
+            default_model,
+        }) => {
             platform::ensure_running(port, &dir).await?;
             let api = Api::connect(port, &dir).await?;
             api.require_desktop_backend().await?;
             let mut dashboard = api.dashboard().await?;
-            ensure!(!selected.is_empty(), "请先勾选要接入的模型");
+            ensure!(!models.is_empty(), "请先勾选要接入的模型");
             let mut failed = false;
             let mut report = Vec::new();
             for (client, _) in clients {
                 let result: Result<String> = async {
-                    let managed = match takeover::status(&dir, client)? {
-                        takeover::Status::Off => None,
-                        takeover::Status::Managed {
-                            health: takeover::Health::Applied,
-                            path,
-                            ..
-                        } => Some(path),
-                        _ => anyhow::bail!("已有接入记录，请在接入状态中检查或恢复后重试"),
-                    };
                     ensure!(
                         client != Client::Vscode || dashboard.vscode_managed_model_ids,
                         "旧后台不支持新版 VS Code 接入，请重启后台"
                     );
-                    let path = match managed.as_ref() {
-                        Some(path) => path.clone(),
-                        None => takeover::defaults(client)
-                            .into_iter()
-                            .next()
-                            .context("未找到客户端配置位置，请先初始化客户端")?,
-                    };
                     let mut settings = dashboard.settings.clone();
-                    let routes = plan_selected_routes(&mut settings, client, &selected)?;
-                    let preferred = routes
-                        .iter()
-                        .find(|r| {
-                            settings
-                                .actual(&r.upstream)
-                                .and_then(|u| u.default_model.as_deref())
-                                == Some(r.model.as_str())
-                        })
-                        .or_else(|| routes.first())
-                        .context("请先添加模型路由")?;
+                    let routes = plan_selected_routes(&mut settings, client, &models, &reasoning)?;
                     ensure!(
                         dashboard.keys.contains_key(client.slug()),
                         "该客户端缺少本地 Key"
                     );
-                    if settings.routes.len() != dashboard.settings.routes.len() {
+                    if settings.routes != dashboard.settings.routes {
                         dashboard = api.save(&settings).await?;
+                        ensure!(
+                            dashboard.settings.routes == settings.routes,
+                            "后台未按预期保存路由和推理设置，请停止旧后台并重启新版"
+                        );
                     }
                     let key = dashboard
                         .keys
                         .get(client.slug())
                         .context("该客户端缺少本地 Key")?;
-                    if managed.is_some() {
-                        takeover::disable(&dir, client)?;
-                    }
-                    takeover::enable(&dir, client, &path, port, key, &routes, &preferred.alias)
-                        .context(if managed.is_some() {
-                            "重新接入失败；请检查接入状态后重试"
-                        } else {
-                            "接入失败"
+                    let (recovered, preferred) =
+                        takeover::reapply(&dir, client, port, key, &routes, |codex_model| {
+                            preferred_route(&settings, &routes, default_model.as_ref(), codex_model)
+                                .expect("route plan is non-empty")
                         })?;
+                    let prefix = if recovered {
+                        "已自动处理接入冲突并重新应用。"
+                    } else {
+                        ""
+                    };
+                    let effort = if client == Client::Codex {
+                        format!(
+                            "，推理强度 {}",
+                            preferred
+                                .reasoning_effort
+                                .as_deref()
+                                .unwrap_or("沿用客户端")
+                        )
+                    } else {
+                        String::new()
+                    };
                     Ok(format!(
-                        "已接入 {} 个模型，请重载或重启客户端",
-                        routes.len()
+                        "{prefix}已接入 {} 个模型，默认模型 {}{effort}。请重载客户端并新建会话。",
+                        routes.len(),
+                        preferred.alias
                     ))
                 }
                 .await;
@@ -389,21 +456,33 @@ pub(super) async fn perform(op: Operation, port: u16, dir: PathBuf) -> Result<Do
         Operation::Save(settings) => {
             Done::Dashboard(api.save(&settings).await?, Some("配置已保存".into()))
         }
+        Operation::SaveAndSync(settings, key) => {
+            let dashboard = api.save(&settings).await?;
+            let result = api.sync_prices(&key).await;
+            Done::PricesSynced(Some(dashboard), key, result)
+        }
+        Operation::SyncPrices(key) => {
+            let result = api.sync_prices(&key).await;
+            Done::PricesSynced(None, key, result)
+        }
         Operation::Fetch(mut settings, id) => {
             #[derive(Deserialize)]
             struct Models {
                 models: Vec<String>,
+                #[serde(default)]
+                model_output_limits: std::collections::BTreeMap<String, u32>,
             }
             let response: Models = api
                 .send(api.request(Method::POST, "models").json(&json!({"id":id})))
                 .await?;
             let count = response.models.len();
-            settings
+            let upstream = settings
                 .upstreams
                 .iter_mut()
                 .find(|u| u.id == id)
-                .context("找不到该上游")?
-                .models = response.models;
+                .context("找不到该上游")?;
+            upstream.models = response.models;
+            upstream.model_output_limits = response.model_output_limits;
             Done::Dashboard(
                 api.save(&settings).await?,
                 Some(format!("已获取 {count} 个模型")),
@@ -435,7 +514,7 @@ mod tests {
     fn selected_cards_reuse_routes_and_register_only_client_compatible_models() {
         let mut settings: Settings = serde_json::from_value(json!({
             "upstreams": [
-                {"id":"open","name":"Open","base_url":"https://example.test", "protocols":["chat","responses"], "models":["org/model","org/new","unselected"]},
+                {"id":"open","name":"Open","base_url":"https://example.test", "protocols":["chat","responses"], "models":["org/model","org/new","unselected"], "model_output_limits":{"org/model":128000}},
                 {"id":"msg","name":"Messages","base_url":"https://example.test", "protocols":["messages"], "models":["org/model"]}
             ],
             "routes": [
@@ -453,26 +532,69 @@ mod tests {
         .into_iter()
         .collect();
         assert!(
-            plan_selected_routes(&mut settings, Client::Codex, &ModelSelection::new()).is_err()
+            plan_selected_routes(&mut settings, Client::Codex, &ModelSelection::new(), &[])
+                .is_err()
         );
         assert_eq!(settings.routes.len(), 2);
-        let codex = plan_selected_routes(&mut settings, Client::Codex, &selected).unwrap();
+        let codex = plan_selected_routes(&mut settings, Client::Codex, &selected, &[]).unwrap();
         assert_eq!(codex.len(), 2);
         assert_eq!(codex[0].alias, "custom");
         assert_eq!(codex[1].alias, "org-new-2");
+        let preferred = |alias| {
+            &preferred_route(&settings, &codex, None, Some(alias))
+                .unwrap()
+                .alias
+        };
+        assert_eq!(preferred("org-new-2"), "org-new-2");
+        assert_eq!(preferred("no-longer-selected"), "custom");
+        assert_eq!(codex[0].max_output_tokens, Some(128_000));
+        assert_eq!(codex[1].max_output_tokens, Some(1_000_000));
+        assert_eq!(codex[0].reasoning_effort.as_deref(), Some("high"));
+        let custom = ModelReasoning {
+            key: ("open".into(), "org/model".into()),
+            limit: 200_000,
+            effort: "low".into(),
+        };
+        let updated =
+            plan_selected_routes(&mut settings, Client::Codex, &selected, &[custom]).unwrap();
+        assert_eq!(updated[0].max_output_tokens, Some(128_000));
+        assert_eq!(updated[0].reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(settings.routes[0].reasoning_effort.as_deref(), Some("low"));
         assert!(
             codex
                 .iter()
                 .all(|r| r.wire == Wire::Responses && r.upstream == "open")
         );
         assert_eq!(settings.routes.len(), 3);
-        plan_selected_routes(&mut settings, Client::Codex, &selected).unwrap();
+        plan_selected_routes(&mut settings, Client::Codex, &selected, &[]).unwrap();
         assert_eq!(settings.routes.len(), 3);
-        let claude = plan_selected_routes(&mut settings, Client::ClaudeCode, &selected).unwrap();
+        let claude =
+            plan_selected_routes(&mut settings, Client::ClaudeCode, &selected, &[]).unwrap();
         assert_eq!(claude.len(), 1);
         assert_eq!(claude[0].wire, Wire::Messages);
         assert_eq!(claude[0].upstream, "msg");
+        settings.upstreams[0].default_model = Some("org/model".into());
+        let explicit = ("open".into(), "org/new".into());
+        let incompatible = ("msg".into(), "org/model".into());
+        assert_eq!(
+            preferred_route(&settings, &codex, Some(&explicit), Some("custom"))
+                .unwrap()
+                .alias,
+            "org-new-2"
+        );
+        assert_eq!(
+            preferred_route(&settings, &codex, Some(&incompatible), Some("org-new-2"))
+                .unwrap()
+                .alias,
+            "custom"
+        );
+        assert_eq!(
+            preferred_route(&settings, &claude, Some(&explicit), None)
+                .unwrap()
+                .upstream,
+            "msg"
+        );
         let stale = [("gone".into(), "missing".into())].into_iter().collect();
-        assert!(plan_selected_routes(&mut settings, Client::Codex, &stale).is_err());
+        assert!(plan_selected_routes(&mut settings, Client::Codex, &stale, &[]).is_err());
     }
 }

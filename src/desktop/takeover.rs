@@ -25,7 +25,7 @@ pub(super) enum Status {
     Managed {
         path: PathBuf,
         health: Health,
-        legacy_vscode: bool,
+        codex_model: Option<String>,
     },
 }
 #[derive(PartialEq, Eq)]
@@ -47,6 +47,8 @@ struct Edit {
     after: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     switchable_models: Vec<String>,
+    #[serde(skip)]
+    codex_models: Vec<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Journal {
@@ -149,8 +151,21 @@ fn journal_path(dir: &Path, client: Client) -> PathBuf {
 fn load_journal(path: &Path) -> Result<Option<Journal>> {
     match fs::read(path) {
         Ok(bytes) => {
-            let journal: Journal = serde_json::from_slice(&bytes).context("接入备份无法读取")?;
+            let mut journal: Journal =
+                serde_json::from_slice(&bytes).context("接入备份无法读取")?;
             ensure!(!journal.files.is_empty(), "接入备份缺少文件记录");
+            // Older journals also contain the exact catalog installed at takeover.
+            if let [config, catalog] = journal.files.as_mut_slice()
+                && config.path.ends_with(file_name(Client::Codex))
+                && catalog.path == config.path.with_file_name(codex::CATALOG_FILE)
+                && let Ok(data) = serde_json::from_str::<serde_json::Value>(&catalog.after)
+                && let Some(models) = data["models"].as_array()
+            {
+                config.codex_models = models
+                    .iter()
+                    .filter_map(|m| m["slug"].as_str().map(str::to_owned))
+                    .collect();
+            }
             Ok(Some(journal))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -160,13 +175,23 @@ fn load_journal(path: &Path) -> Result<Option<Journal>> {
 
 pub(super) fn status(dir: &Path, client: Client) -> Result<Status> {
     let _lock = locked(dir)?;
+    status_locked(dir, client)
+}
+
+fn status_locked(dir: &Path, client: Client) -> Result<Status> {
     let Some(journal) = load_journal(&journal_path(dir, client))? else {
         return Ok(Status::Off);
     };
     let mut health = Health::Applied;
+    let mut codex_model = None;
     for f in &journal.files {
         match snapshot(&f.path) {
-            Ok(now) if f.matches_after(&now) => {}
+            Ok(now) if f.matches_after(&now) => {
+                if client == Client::Codex && f.path.ends_with(file_name(client)) {
+                    codex_model =
+                        now.and_then(|s| codex::selection(&s.text).map(|(alias, ..)| alias));
+                }
+            }
             Ok(now) if f.matches_before(&now) => health = Health::Partial,
             _ => {
                 health = Health::Conflict;
@@ -177,7 +202,7 @@ pub(super) fn status(dir: &Path, client: Client) -> Result<Status> {
     Ok(Status::Managed {
         path: journal.files[0].path.clone(),
         health,
-        legacy_vscode: client == Client::Vscode && journal.files.len() == 1,
+        codex_model,
     })
 }
 
@@ -238,8 +263,15 @@ fn write(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
 }
 
 impl Edit {
-    fn plan(path: PathBuf, update: impl FnOnce(Option<&str>) -> Result<String>) -> Result<Self> {
-        let before = snapshot(&path).with_context(|| format!("读取 {} 失败", path.display()))?;
+    fn plan(
+        path: PathBuf,
+        baselines: &[(PathBuf, Option<Snapshot>)],
+        update: impl FnOnce(Option<&str>) -> Result<String>,
+    ) -> Result<Self> {
+        let before = match baselines.iter().find(|(candidate, _)| candidate == &path) {
+            Some((_, before)) => before.clone(),
+            None => snapshot(&path).with_context(|| format!("读取 {} 失败", path.display()))?,
+        };
         let after = update(
             before
                 .as_ref()
@@ -251,6 +283,7 @@ impl Edit {
             before,
             after,
             switchable_models: Vec::new(),
+            codex_models: Vec::new(),
         })
     }
     fn matches_before(&self, now: &Option<Snapshot>) -> bool {
@@ -262,6 +295,9 @@ impl Edit {
         };
         if now.text == self.after {
             return true;
+        }
+        if !self.codex_models.is_empty() {
+            return codex::picker_change(self, &now.text);
         }
         if self.switchable_models.is_empty() {
             return false;
@@ -339,7 +375,21 @@ fn primary_path(client: Client, path: &Path) -> Result<PathBuf> {
     Ok(parent.join(name))
 }
 
-pub(super) fn enable(
+#[cfg(test)]
+fn enable(
+    dir: &Path,
+    client: Client,
+    path: &Path,
+    port: u16,
+    key: &str,
+    routes: &[Route],
+    alias: &str,
+) -> Result<()> {
+    let _lock = locked(dir)?;
+    enable_locked(dir, client, path, port, key, routes, alias)
+}
+
+fn enable_locked(
     dir: &Path,
     client: Client,
     path: &Path,
@@ -349,7 +399,6 @@ pub(super) fn enable(
     alias: &str,
 ) -> Result<()> {
     ensure!(client != Client::Generic, "通用客户端不支持自动接入");
-    let _lock = locked(dir)?;
     let record = journal_path(dir, client);
     ensure!(
         load_journal(&record)?.is_none(),
@@ -366,7 +415,7 @@ pub(super) fn enable(
         .find(|r| r.alias == alias)
         .or_else(|| alias.is_empty().then(|| routes.first()).flatten())
         .context("找不到选中的模型路由，请刷新配置后重试")?;
-    let files = formats::plan(client, &path, port, key, &routes, selected)?;
+    let files = formats::plan(client, &path, port, key, &routes, selected, &[])?;
     let data_dir = dir.canonicalize()?;
     ensure!(
         !files.iter().any(|edit| edit.path.starts_with(&data_dir)),
@@ -406,8 +455,131 @@ pub(super) fn enable(
     Ok(())
 }
 
+/// Restore a safe baseline and apply all selected routes without releasing the
+/// switch lock. Supported conflicts rebase the journal onto the external config.
+pub(super) fn reapply<'a>(
+    dir: &Path,
+    client: Client,
+    port: u16,
+    key: &str,
+    routes: &'a [Route],
+    select: impl FnOnce(Option<&str>) -> &'a Route,
+) -> Result<(bool, &'a Route)> {
+    let _lock = locked(dir)?;
+    let (path, preferred, recovered) = match status_locked(dir, client)? {
+        Status::Off => (
+            defaults(client)
+                .into_iter()
+                .next()
+                .context("未找到客户端配置位置，请先初始化客户端")?,
+            select(None),
+            false,
+        ),
+        Status::Managed {
+            path,
+            health,
+            codex_model,
+            ..
+        } => {
+            let preferred = select(codex_model.as_deref());
+            let preflight = |baselines: &[(PathBuf, Option<Snapshot>)]| {
+                let path = primary_path(client, &path)?;
+                let compatible: Vec<_> = routes
+                    .iter()
+                    .filter(|r| r.client == client && client.allows(r.wire))
+                    .collect();
+                formats::plan(client, &path, port, key, &compatible, preferred, baselines)?;
+                Ok(())
+            };
+            match health {
+                Health::Conflict if client == Client::Codex => {
+                    codex::preserve_changes_and_disable_locked(dir, preflight)?;
+                }
+                Health::Conflict => recover_structured_locked(dir, client, preflight)?,
+                Health::Applied | Health::Partial => disable_locked(dir, client)?,
+            }
+            (path, preferred, health != Health::Applied)
+        }
+    };
+    enable_locked(dir, client, &path, port, key, routes, &preferred.alias)
+        .context("应用客户端配置失败，请检查接入状态后重试")?;
+    Ok((recovered, preferred))
+}
+
+fn recover_structured_locked(
+    dir: &Path,
+    client: Client,
+    preflight: impl FnOnce(&[(PathBuf, Option<Snapshot>)]) -> Result<()>,
+) -> Result<()> {
+    let record = journal_path(dir, client);
+    let journal = load_journal(&record)?.context("没有可恢复的客户端接入备份")?;
+    let mut current = Vec::new();
+    let mut baselines = Vec::new();
+    for edit in &journal.files {
+        let now = snapshot(&edit.path)?;
+        let baseline = if edit.matches_after(&now) {
+            edit.before.clone()
+        } else if edit.matches_before(&now) {
+            now.clone()
+        } else {
+            now.as_ref()
+                .map(|snap| {
+                    Ok::<_, anyhow::Error>(Snapshot {
+                        text: formats::merge_restore(client, edit, snap)?,
+                        mode: snap.mode,
+                    })
+                })
+                .transpose()?
+        };
+        baselines.push((edit.path.clone(), baseline));
+        current.push(now);
+    }
+    preflight(&baselines).context("无法安全合并外部改动，未覆盖现有配置")?;
+
+    let save_backup = || -> Result<()> {
+        let mut backup = tempfile::Builder::new()
+            .prefix(&format!("client-switch-{}-recovery-", client.slug()))
+            .suffix(".json")
+            .tempfile_in(dir)?;
+        serde_json::to_writer_pretty(
+            &mut backup,
+            &serde_json::json!({"previous_journal": journal, "current": current}),
+        )?;
+        backup.write_all(b"\n")?;
+        backup.as_file().sync_all()?;
+        backup.keep()?;
+        Ok(())
+    };
+    save_backup().context("无法保存恢复备份，未修改客户端配置")?;
+    let check_unchanged = |path: &Path, now: &Option<Snapshot>| -> Result<()> {
+        ensure!(
+            &snapshot(path)? == now,
+            "配置在恢复过程中又被修改，未覆盖：{}",
+            path.display()
+        );
+        Ok(())
+    };
+    for ((path, _), now) in baselines.iter().zip(&current) {
+        check_unchanged(path, now)?;
+    }
+    for ((path, baseline), now) in baselines.iter().zip(&current) {
+        check_unchanged(path, now)?;
+        if baseline != now {
+            match baseline {
+                Some(baseline) => write(path, &baseline.text, baseline.mode)?,
+                None => fs::remove_file(path)?,
+            }
+        }
+    }
+    fs::remove_file(record).context("配置已清理，但未能移除旧接入记录")
+}
+
 pub(super) fn disable(dir: &Path, client: Client) -> Result<()> {
     let _lock = locked(dir)?;
+    disable_locked(dir, client)
+}
+
+fn disable_locked(dir: &Path, client: Client) -> Result<()> {
     let record = journal_path(dir, client);
     let Some(journal) = load_journal(&record)? else {
         return Ok(());
@@ -435,6 +607,8 @@ mod tests {
             display_name: format!("可见名称 {alias}"),
             upstream: "private-upstream".into(),
             model: "private-model-id".into(),
+            max_output_tokens: None,
+            reasoning_effort: None,
         }
     }
     const KEY: &str = "local-key-only";
@@ -446,6 +620,10 @@ mod tests {
     }
     fn enable_test(dir: &Path, client: Client, path: &Path, routes: &[Route]) -> Result<()> {
         enable(dir, client, path, 1234, KEY, routes, "")
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
     #[test]
@@ -493,7 +671,6 @@ mod tests {
             status(&dir, client).unwrap(),
             Status::Managed {
                 health: Health::Applied,
-                legacy_vscode: false,
                 ..
             }
         ));
@@ -584,22 +761,162 @@ mod tests {
     }
 
     #[test]
+    fn claude_reapply_preserves_external_gateway_as_the_restore_target() {
+        let (tmp, dir) = fixture();
+        let client = Client::ClaudeCode;
+        let path = tmp.path().join(file_name(client));
+        fs::write(&path, r#"{"model":"before","env":{"OTHER":"keep"}}"#).unwrap();
+        let routes = [route(client, Wire::Messages, "selected")];
+        enable_test(&dir, client, &path, &routes).unwrap();
+
+        let mut external = read_json(&path);
+        external["model"] = "external-model".into();
+        external["env"]["ANTHROPIC_BASE_URL"] = "https://external.test".into();
+        external["env"]["ANTHROPIC_API_KEY"] = "external-key".into();
+        external["env"]["OTHER"] = "edited".into();
+        external["permissions"] = serde_json::json!({"allow":["Read"]});
+        fs::write(&path, external.to_string()).unwrap();
+
+        assert!(
+            reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0])
+                .unwrap()
+                .0
+        );
+        let applied = read_json(&path);
+        assert_eq!(
+            applied["env"]["ANTHROPIC_BASE_URL"],
+            "http://127.0.0.1:17864/claude-code"
+        );
+        assert_eq!(applied["env"]["ANTHROPIC_AUTH_TOKEN"], KEY);
+        assert!(applied["env"].get("ANTHROPIC_API_KEY").is_none());
+        assert_eq!(applied["model"], "selected");
+        assert_eq!(applied["env"]["OTHER"], "edited");
+        assert_eq!(applied["permissions"], external["permissions"]);
+
+        disable(&dir, client).unwrap();
+        assert_eq!(
+            read_json(&path),
+            serde_json::json!({
+                "model":"external-model", "env":{
+                    "OTHER":"edited", "ANTHROPIC_BASE_URL":"https://external.test",
+                    "ANTHROPIC_API_KEY":"external-key"
+                }, "permissions":{"allow":["Read"]}
+            })
+        );
+    }
+
+    #[test]
+    fn vscode_reapply_preserves_external_group_and_rejects_modifying_the_vulcan_group() {
+        let (tmp, dir) = fixture();
+        let client = Client::Vscode;
+        let path = tmp.path().join(file_name(client));
+        let settings = path.with_file_name("settings.json");
+        let routes = [route(client, Wire::Responses, "selected")];
+        enable_test(&dir, client, &path, &routes).unwrap();
+        let group = serde_json::json!({"name":"External","vendor":"customendpoint","models":[{"id":"external-model"}]});
+        let mut catalog = read_json(&path);
+        catalog.as_array_mut().unwrap().insert(0, group.clone());
+        let external =
+            serde_json::json!({"chat.defaultModel":"external-model","editor.fontSize":17});
+        fs::write(&path, catalog.to_string()).unwrap();
+        fs::write(&settings, external.to_string()).unwrap();
+
+        assert!(
+            reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0])
+                .unwrap()
+                .0
+        );
+        let installed = read_json(&path);
+        assert_eq!(installed[0], group);
+        assert_eq!(
+            installed[1]["models"][0]["url"],
+            "http://127.0.0.1:17864/vscode/v1/responses"
+        );
+        let current_settings = read_json(&settings);
+        assert_eq!(current_settings["chat.defaultModel"], "vulcan/selected");
+        assert_eq!(current_settings["editor.fontSize"], 17);
+
+        let mut protected = installed.clone();
+        protected[1]["apiKey"] = "external-key".into();
+        fs::write(&path, protected.to_string()).unwrap();
+        let journal = fs::read(journal_path(&dir, client)).unwrap();
+        assert!(reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0]).is_err());
+        assert_eq!(read_json(&path), protected);
+        assert_eq!(read_json(&settings), current_settings);
+        assert_eq!(fs::read(journal_path(&dir, client)).unwrap(), journal);
+
+        // Restore the precise last write so normal disable can proceed.
+        let saved = load_journal(&journal_path(&dir, client)).unwrap().unwrap();
+        fs::write(&path, &saved.files[0].after).unwrap();
+        disable(&dir, client).unwrap();
+        assert_eq!(read_json(&path), serde_json::json!([group]));
+        assert_eq!(read_json(&settings), external);
+    }
+
+    #[test]
+    fn codex_picker_allows_reapplying_effort_but_not_other_edits() {
+        let (tmp, dir) = fixture();
+        let c = Client::Codex;
+        let path = tmp.path().join(file_name(c));
+        let mut routes = [
+            route(c, Wire::Responses, "first"),
+            route(c, Wire::Responses, "second"),
+        ];
+        fs::write(&path, "model_reasoning_effort = \"none\"\n").unwrap();
+        enable_test(&dir, c, &path, &routes).unwrap();
+        let original = fs::read_to_string(&path).unwrap();
+        let picked = original.replacen("\"first\"", "\"second\"", 1);
+        assert_ne!(original, picked);
+        for invalid in [
+            picked.replace("second", "unknown"),
+            format!("{picked}# unrelated\n"),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            assert!(disable(&dir, c).is_err());
+        }
+        fs::write(&path, picked).unwrap();
+        routes[0].reasoning_effort = Some("medium".into());
+        routes[1].reasoning_effort = Some("high".into());
+        // Both the picker change and subsequent unchanged reapplications keep the selection.
+        for _ in 0..2 {
+            let Status::Managed {
+                health: Health::Applied,
+                codex_model: Some(alias),
+                ..
+            } = status(&dir, c).unwrap()
+            else {
+                panic!("expected managed Codex selection");
+            };
+            assert_eq!(alias, "second");
+            disable(&dir, c).unwrap();
+            enable(&dir, c, &path, 1234, KEY, &routes, &alias).unwrap();
+            let doc = fs::read_to_string(&path)
+                .unwrap()
+                .parse::<toml_edit::DocumentMut>()
+                .unwrap();
+            assert_eq!(doc["model"].as_str(), Some("second"));
+            assert_eq!(doc["model_reasoning_effort"].as_str(), Some("high"));
+        }
+    }
+    #[test]
     fn codex_has_local_auth_and_a_reversible_model_catalog() {
         let (tmp, dir) = fixture();
         let client = Client::Codex;
         let main = tmp.path().join(file_name(client));
-        let routes = [
+        let mut routes = [
             route(client, Wire::Responses, "r"),
             route(client, Wire::Responses, "fast"),
         ];
-        let before =
-            "# preserved comment\nmodel = 'old'\n[model_providers.existing]\nname = 'Existing'\n";
+        routes[0].reasoning_effort = Some("high".into());
+        routes[1].reasoning_effort = Some("low".into());
+        let before = "# preserved comment\nmodel = 'old'\nmodel_reasoning_effort = 'medium'\n[model_providers.existing]\nname = 'Existing'\n";
         fs::write(&main, before).unwrap();
         enable_test(&dir, client, &main, &routes).unwrap();
         let source = fs::read_to_string(&main).unwrap();
         assert!(source.contains("# preserved comment"));
         let doc = source.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(doc["model"].as_str(), Some("r"));
+        assert_eq!(doc["model_reasoning_effort"].as_str(), Some("high"));
         assert_eq!(
             doc["model_providers"]["existing"]["name"].as_str(),
             Some("Existing")
@@ -623,6 +940,12 @@ mod tests {
         assert_eq!(catalog["models"][0]["display_name"], "可见名称 r");
         assert_eq!(catalog["models"][1]["slug"], "fast");
         assert_eq!(catalog["models"][1]["display_name"], "可见名称 fast");
+        assert_eq!(catalog["models"][0]["default_reasoning_level"], "high");
+        assert_eq!(
+            catalog["models"][0]["supported_reasoning_levels"][0]["effort"],
+            "high"
+        );
+        assert_eq!(catalog["models"][1]["default_reasoning_level"], "low");
         // Simulate interruption halfway through restoring multiple files.
         fs::remove_file(path).unwrap();
         assert!(matches!(
@@ -632,9 +955,42 @@ mod tests {
                 ..
             }
         ));
+        let (recovered, selected) =
+            reapply(&dir, client, 2345, KEY, &routes, |_| &routes[1]).unwrap();
+        assert!(recovered);
+        assert_eq!(selected.alias, "fast");
+        assert!(path.is_file());
+        assert!(
+            fs::read_to_string(&main)
+                .unwrap()
+                .contains("127.0.0.1:2345")
+        );
         disable(&dir, client).unwrap();
         assert_eq!(fs::read_to_string(main).unwrap(), before);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn codex_reapply_preflights_the_merged_config_before_changing_files() {
+        let (tmp, dir) = fixture();
+        let client = Client::Codex;
+        let path = tmp.path().join(file_name(client));
+        let catalog = path.with_file_name(codex::CATALOG_FILE);
+        let mut routes = [route(client, Wire::Responses, "vulcan-model")];
+        enable_test(&dir, client, &path, &routes).unwrap();
+        let external = format!(
+            "model_reasoning_effort = 4\n{}",
+            fs::read_to_string(&path).unwrap()
+        );
+        fs::write(&path, &external).unwrap();
+        let old_catalog = fs::read(&catalog).unwrap();
+        let record = journal_path(&dir, client);
+        let old_record = fs::read(&record).unwrap();
+        routes[0].reasoning_effort = Some("high".into());
+        assert!(reapply(&dir, client, 1234, KEY, &routes, |_| &routes[0]).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), external);
+        assert_eq!(fs::read(catalog).unwrap(), old_catalog);
+        assert_eq!(fs::read(record).unwrap(), old_record);
     }
 
     #[test]
@@ -675,7 +1031,24 @@ mod tests {
         assert!(disable(&dir, client).is_err());
         assert_eq!(fs::read_to_string(&main).unwrap(), external);
 
-        preserve_changes_and_disable(&dir).unwrap();
+        let (recovered, preferred) =
+            reapply(&dir, client, 1234, KEY, &routes, |_| &routes[0]).unwrap();
+        assert!(recovered);
+        assert_eq!(preferred.alias, "vulcan-model");
+        assert!(matches!(
+            status(&dir, client).unwrap(),
+            Status::Managed {
+                health: Health::Applied,
+                ..
+            }
+        ));
+        let reapplied = fs::read_to_string(&main)
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        assert_eq!(reapplied["model_provider"].as_str(), Some("vulcan-router"));
+        assert_eq!(reapplied["model"].as_str(), Some("vulcan-model"));
+        disable(&dir, client).unwrap();
         assert!(matches!(status(&dir, client).unwrap(), Status::Off));
         assert!(!catalog.exists());
         let kept = fs::read_to_string(&main).unwrap();
@@ -726,23 +1099,6 @@ mod tests {
             backup["previous_journal"],
             serde_json::from_slice::<Value>(&old_record).unwrap()
         );
-
-        enable_test(&dir, client, &main, &routes).unwrap();
-        assert!(matches!(
-            status(&dir, client).unwrap(),
-            Status::Managed {
-                health: Health::Applied,
-                ..
-            }
-        ));
-        let reapplied = fs::read_to_string(&main)
-            .unwrap()
-            .parse::<toml_edit::DocumentMut>()
-            .unwrap();
-        assert_eq!(reapplied["model_provider"].as_str(), Some("vulcan-router"));
-        assert_eq!(reapplied["model"].as_str(), Some("vulcan-model"));
-        disable(&dir, client).unwrap();
-        assert_eq!(fs::read_to_string(main).unwrap(), kept);
     }
 
     #[test]
@@ -752,10 +1108,12 @@ mod tests {
         let main = tmp.path().join(file_name(client));
         fs::write(
             &main,
-            "model = 'old'\nmodel_catalog_json = 'original.json'\n",
+            "model = 'old'\nmodel_reasoning_effort = 'medium'\nmodel_catalog_json = 'original.json'\n",
         )
         .unwrap();
-        enable_test(&dir, client, &main, &[route(client, Wire::Responses, "r")]).unwrap();
+        let mut route = route(client, Wire::Responses, "r");
+        route.reasoning_effort = Some("high".into());
+        enable_test(&dir, client, &main, &[route]).unwrap();
         let mut doc = fs::read_to_string(&main)
             .unwrap()
             .parse::<toml_edit::DocumentMut>()
@@ -773,6 +1131,7 @@ mod tests {
             .unwrap();
         assert_eq!(doc["model"].as_str(), Some("new-external-model"));
         assert_eq!(doc["model_catalog_json"].as_str(), Some("original.json"));
+        assert_eq!(doc["model_reasoning_effort"].as_str(), Some("medium"));
         assert_eq!(doc["approval_policy"].as_str(), Some("never"));
         assert!(!doc.contains_key("model_provider"));
         assert!(!doc.contains_key("model_providers"));
@@ -784,13 +1143,15 @@ mod tests {
         let client = Client::Codex;
         let main = tmp.path().join(file_name(client));
         let catalog = main.with_file_name(codex::CATALOG_FILE);
-        enable_test(&dir, client, &main, &[route(client, Wire::Responses, "r")]).unwrap();
+        let routes = [route(client, Wire::Responses, "r")];
+        enable_test(&dir, client, &main, &routes).unwrap();
         let applied_config = fs::read_to_string(&main).unwrap();
         let applied_catalog = fs::read_to_string(&catalog).unwrap();
         let assert_refuses = |config: &str, models: &str| {
             fs::write(&main, config).unwrap();
             fs::write(&catalog, models).unwrap();
             assert!(preserve_changes_and_disable(&dir).is_err());
+            assert!(reapply(&dir, client, 1234, KEY, &routes, |_| &routes[0]).is_err());
             assert_eq!(fs::read_to_string(&main).unwrap(), config);
             assert_eq!(fs::read_to_string(&catalog).unwrap(), models);
             assert!(journal_path(&dir, client).exists());
@@ -900,6 +1261,111 @@ mod tests {
     }
 
     #[test]
+    fn harness_reapply_preserves_external_patches_and_refs() {
+        use serde_yaml_ng::Value as Yaml;
+        let (tmp, dir) = fixture();
+        let client = Client::DeepseekHarness;
+        let profile = tmp.path().join("profiles/test");
+        fs::create_dir_all(&profile).unwrap();
+        let path = profile.join(file_name(client));
+        let refs_path = tmp.path().join(".credentials.yaml");
+        let routes = [route(client, Wire::Chat, "selected")];
+        let read_yaml =
+            |path: &Path| -> Yaml { serde_yaml_ng::from_slice(&fs::read(path).unwrap()).unwrap() };
+        let write_yaml = |path: &Path, value: &Yaml| {
+            fs::write(path, serde_yaml_ng::to_string(value).unwrap()).unwrap();
+        };
+        enable_test(&dir, client, &path, &routes).unwrap();
+
+        let external_patch: Yaml = serde_yaml_ng::from_str("id: unrelated\nflag: true\n").unwrap();
+        let mut profile = read_yaml(&path);
+        profile[0]["config"]["providers"]["external"] =
+            serde_yaml_ng::from_str("apiKeyEnv: EXTERNAL\n").unwrap();
+        profile[1]["config"]["provider"] = "external".into();
+        profile[1]["config"]["model"] = "external-model".into();
+        profile[1]["config"]["reasoningEffort"] = "low".into();
+        profile
+            .as_sequence_mut()
+            .unwrap()
+            .push(external_patch.clone());
+        write_yaml(&path, &profile);
+        let mut refs = read_yaml(&refs_path);
+        refs["refs"]["EXTERNAL"] = "external-key".into();
+        write_yaml(&refs_path, &refs);
+
+        assert!(
+            reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0])
+                .unwrap()
+                .0
+        );
+        let applied_profile = read_yaml(&path);
+        let applied_refs = read_yaml(&refs_path);
+        assert_eq!(
+            applied_profile[0]["config"]["providers"]["external"]["apiKeyEnv"].as_str(),
+            Some("EXTERNAL")
+        );
+        assert_eq!(
+            applied_profile[0]["config"]["providers"]["vulcan-chat"]["baseURL"].as_str(),
+            Some("http://127.0.0.1:17864/deepseek-harness/v1")
+        );
+        assert_eq!(
+            applied_profile[1]["config"]["model"].as_str(),
+            Some("selected")
+        );
+        assert_eq!(applied_profile[2], external_patch);
+        assert_eq!(
+            applied_refs["refs"]["EXTERNAL"].as_str(),
+            Some("external-key")
+        );
+        assert_eq!(
+            applied_refs["refs"]["VULCAN_DSH_CHAT_KEY"].as_str(),
+            Some(KEY)
+        );
+
+        let saved = fs::read(journal_path(&dir, client)).unwrap();
+        let patch_text = fs::read_to_string(&path).unwrap();
+        let refs_text = fs::read_to_string(&refs_path).unwrap();
+        let mut protected = applied_refs;
+        protected["refs"]["VULCAN_DSH_CHAT_KEY"] = "changed".into();
+        write_yaml(&refs_path, &protected);
+        assert!(reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0]).is_err());
+        assert_eq!(read_yaml(&refs_path), protected);
+        assert_eq!(fs::read_to_string(&path).unwrap(), patch_text);
+        assert_eq!(fs::read(journal_path(&dir, client)).unwrap(), saved);
+        fs::write(&refs_path, &refs_text).unwrap();
+        let mut protected = applied_profile;
+        protected[0]["config"]["providers"]["vulcan-chat"]["baseURL"] =
+            "https://external.test".into();
+        write_yaml(&path, &protected);
+        assert!(reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0]).is_err());
+        assert_eq!(read_yaml(&path), protected);
+        assert_eq!(fs::read_to_string(&refs_path).unwrap(), refs_text);
+        assert_eq!(fs::read(journal_path(&dir, client)).unwrap(), saved);
+        fs::write(&path, patch_text).unwrap();
+
+        disable(&dir, client).unwrap();
+        let restored = read_yaml(&path);
+        assert_eq!(restored[0]["id"].as_str(), Some("llm-pi-ai"));
+        assert_eq!(
+            restored[0]["config"]["providers"]["external"]["apiKeyEnv"].as_str(),
+            Some("EXTERNAL")
+        );
+        assert!(
+            restored[0]["config"]["providers"]
+                .get("vulcan-chat")
+                .is_none()
+        );
+        assert_eq!(restored[1]["id"].as_str(), Some("agent-default-model"));
+        assert_eq!(restored[1]["config"], profile[1]["config"]);
+        assert_eq!(restored[2], external_patch);
+        assert_eq!(
+            read_yaml(&refs_path),
+            serde_yaml_ng::from_str::<Yaml>("version: 1\nrefs:\n  EXTERNAL: external-key\n")
+                .unwrap()
+        );
+    }
+
+    #[test]
     fn openclaw_keeps_unrelated_settings_and_extends_existing_allowlist() {
         let (tmp, dir) = fixture();
         let client = Client::Openclaw;
@@ -929,6 +1395,59 @@ mod tests {
         );
         disable(&dir, client).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn openclaw_reapply_retains_external_fallbacks_and_protects_provider() {
+        let (tmp, dir) = fixture();
+        let client = Client::Openclaw;
+        let path = tmp.path().join(file_name(client));
+        fs::write(
+            &path,
+            r#"{"agents":{"defaults":{"model":"external/model"}}}"#,
+        )
+        .unwrap();
+        let routes = [route(client, Wire::Responses, "selected")];
+        enable_test(&dir, client, &path, &routes).unwrap();
+
+        let mut external = read_json(&path);
+        external["agents"]["defaults"]["model"]["fallbacks"] =
+            serde_json::json!(["external/fallback"]);
+        fs::write(&path, external.to_string()).unwrap();
+        assert!(
+            reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0])
+                .unwrap()
+                .0
+        );
+        let applied = fs::read_to_string(&path).unwrap();
+        let active = read_json(&path);
+        assert_eq!(
+            active["agents"]["defaults"]["model"],
+            serde_json::json!({
+                "primary":"vulcan-responses/selected", "fallbacks":["external/fallback"]
+            })
+        );
+        assert_eq!(
+            active["models"]["providers"]["vulcan-responses"]["baseUrl"],
+            "http://127.0.0.1:17864/openclaw/v1"
+        );
+
+        let mut protected = active;
+        protected["models"]["providers"]["vulcan-responses"]["apiKey"] = "external-key".into();
+        fs::write(&path, protected.to_string()).unwrap();
+        let journal = fs::read(journal_path(&dir, client)).unwrap();
+        assert!(reapply(&dir, client, 17864, KEY, &routes, |_| &routes[0]).is_err());
+        assert_eq!(read_json(&path), protected);
+        assert_eq!(fs::read(journal_path(&dir, client)).unwrap(), journal);
+        fs::write(&path, applied).unwrap();
+
+        disable(&dir, client).unwrap();
+        assert_eq!(
+            read_json(&path),
+            serde_json::json!({
+                "agents":{"defaults":{"model":{"primary":"external/model","fallbacks":["external/fallback"]}}}
+            })
+        );
     }
 
     #[test]

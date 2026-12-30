@@ -8,11 +8,15 @@ use axum::{
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use crate::{
     billing::{self, Ledger, Record, Usage},
     config::{Client, Route, Upstream, Wire, route_alias},
+    pricing,
     server::{ApiError, App},
 };
 
@@ -62,10 +66,19 @@ async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8
     Ok(bytes)
 }
 
-pub async fn discover(http: &reqwest::Client, u: &Upstream) -> Result<Vec<String>, ApiError> {
+pub struct Discovery {
+    pub models: Vec<String>,
+    pub limits: BTreeMap<String, u32>,
+    pub prices: Vec<billing::Price>,
+}
+
+pub async fn discover(http: &reqwest::Client, u: &Upstream) -> Result<Discovery, ApiError> {
     let wire = u.protocols[0];
     let mut next: Option<String> = None;
     let mut models = BTreeSet::new();
+    let mut limits = BTreeMap::new();
+    let mut prices = BTreeMap::new();
+    let mut duplicate_prices = BTreeSet::new();
     let base = u.base().map_err(ApiError::bad)?;
     for _ in 0..30 {
         let mut url = base.join("models").map_err(ApiError::bad)?;
@@ -102,11 +115,55 @@ pub async fn discover(http: &reqwest::Client, u: &Upstream) -> Result<Vec<String
                 })
                 .map(str::to_owned),
         );
+        for model in data {
+            if let Some(id) = model
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| models.contains(*id))
+                && let Some(price) = pricing::model_price(&u.id, id, &model["pricing"])
+                && prices.insert(id.to_owned(), price).is_some()
+            {
+                duplicate_prices.insert(id.to_owned());
+            }
+            if let Some(id) = model
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| models.contains(*id))
+                && let Some(limit) = [
+                    "max_output_tokens",
+                    "max_completion_tokens",
+                    "max_output_length",
+                ]
+                .iter()
+                .find_map(|field| {
+                    model
+                        .get(field)?
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|&n| n > 0)
+                })
+            {
+                limits.insert(id.to_owned(), limit);
+            }
+        }
         if !wire.is_anthropic()
             || body.get("has_more") != Some(&Value::Bool(true))
             || models.len() >= 5000
         {
-            return Ok(models.into_iter().take(5000).collect());
+            let models: Vec<_> = models.into_iter().take(5000).collect();
+            limits.retain(|id, _| models.binary_search(id).is_ok());
+            let prices = prices
+                .into_iter()
+                .filter_map(|(id, price)| {
+                    (models.binary_search(&id).is_ok() && !duplicate_prices.contains(&id))
+                        .then_some(price)
+                })
+                .collect();
+            return Ok(Discovery {
+                models,
+                limits,
+                prices,
+            });
         }
         let cursor = body
             .get("last_id")
@@ -351,6 +408,34 @@ fn select_route<'a>(
     ))
 }
 
+fn apply_reasoning(payload: &mut Value, route: &Route) {
+    if let Some(limit) = route.max_output_tokens {
+        let field = match route.wire {
+            Wire::Chat => "max_completion_tokens",
+            Wire::Responses => "max_output_tokens",
+            Wire::Messages => "max_tokens",
+        };
+        if route.wire == Wire::Chat {
+            payload.as_object_mut().unwrap().remove("max_tokens");
+        }
+        payload[field] = json!(limit);
+    }
+    if let Some(effort) = &route.reasoning_effort {
+        let container = match route.wire {
+            Wire::Chat => {
+                payload["reasoning_effort"] = json!(effort);
+                return;
+            }
+            Wire::Responses => "reasoning",
+            Wire::Messages => "output_config",
+        };
+        if !payload[container].is_object() {
+            payload[container] = json!({});
+        }
+        payload[container]["effort"] = json!(effort);
+    }
+}
+
 async fn forward(
     app: App,
     slug: String,
@@ -385,6 +470,9 @@ async fn forward(
         )
     };
     payload["model"] = json!(r.model);
+    if endpoint != "messages/count_tokens" {
+        apply_reasoning(&mut payload, &r);
+    }
     if wire == Wire::Chat
         && u.request_chat_usage
         && payload.get("stream") == Some(&Value::Bool(true))
@@ -670,7 +758,43 @@ mod route_tests {
             upstream: upstream.into(),
             model: model.into(),
             wire: Wire::Responses,
+            max_output_tokens: None,
+            reasoning_effort: None,
         }
+    }
+
+    #[test]
+    fn reasoning_overrides_are_optional_and_protocol_specific() {
+        let mut route = codex("local", "one", "model");
+        let original = json!({"model":"model", "max_tokens": 20, "reasoning":{"summary":"auto"}, "output_config":{"format":{"type":"text"}}});
+        let mut payload = original.clone();
+        apply_reasoning(&mut payload, &route);
+        assert_eq!(payload, original);
+
+        route.max_output_tokens = Some(100);
+        route.reasoning_effort = Some("high".into());
+        apply_reasoning(&mut payload, &route);
+        assert_eq!(payload["max_output_tokens"], 100);
+        assert_eq!(
+            payload["reasoning"],
+            json!({"summary":"auto", "effort":"high"})
+        );
+
+        route.wire = Wire::Chat;
+        let mut payload = original.clone();
+        apply_reasoning(&mut payload, &route);
+        assert!(payload.get("max_tokens").is_none());
+        assert_eq!(payload["max_completion_tokens"], 100);
+        assert_eq!(payload["reasoning_effort"], "high");
+
+        route.wire = Wire::Messages;
+        let mut payload = original;
+        apply_reasoning(&mut payload, &route);
+        assert_eq!(payload["max_tokens"], 100);
+        assert_eq!(
+            payload["output_config"],
+            json!({"format":{"type":"text"}, "effort":"high"})
+        );
     }
 
     #[test]

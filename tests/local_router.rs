@@ -119,6 +119,7 @@ async fn routes_local_protocols_and_persists_the_bill() {
         .route("/prefix/v1/responses",post(|h:HeaderMap,Json(body):Json<Value>| async move {
             assert_eq!(h["authorization"],"Bearer upstream-secret");
             if body["model"] == "provider/next" {
+                assert_eq!(body["reasoning"]["effort"],"high");
                 return Json(json!({"model":"provider/next","usage":{"input_tokens":4,"output_tokens":1}})).into_response();
             }
             assert_eq!(body["model"],"provider/model");
@@ -216,7 +217,7 @@ async fn routes_local_protocols_and_persists_the_bill() {
         {"client":"generic","alias":"local-response","display_name":"Responses","upstream":"u","model":"provider/model","wire":"responses"},
         {"client":"vscode","alias":"local-response","display_name":"Vulcan for VS Code","upstream":"u","model":"provider/model","wire":"responses"},
         {"client":"codex","alias":"local-codex","display_name":"Codex VS Code","upstream":"u","model":"provider/model","wire":"responses"},
-        {"client":"codex","alias":"codex-fast","display_name":"Fast Codex","upstream":"u","model":"provider/next","wire":"responses"},
+        {"client":"codex","alias":"codex-fast","reasoning_effort":"high","display_name":"Fast Codex","upstream":"u","model":"provider/next","wire":"responses"},
         {"client":"claude_code","alias":"local-claude","display_name":"Claude alias","upstream":"a","model":"anthropic-model","wire":"messages"},
         {"client":"claude_code","alias":"claude-fast","display_name":"Fast Claude","upstream":"a","model":"anthropic-next","wire":"messages"}]});
     let mut prices = json!({"rules":[
@@ -651,7 +652,7 @@ async fn routes_local_protocols_and_persists_the_bill() {
 
     // Existing Codex sessions may send a real upstream ID, rather than the catalog alias.
     let reply: Value = relay("codex/v1/responses", codex)
-        .json(&json!({"model":"provider/next"}))
+        .json(&json!({"model":"provider/next","reasoning":{"effort":"medium"}}))
         .send()
         .await
         .unwrap()
@@ -698,6 +699,131 @@ async fn routes_local_protocols_and_persists_the_bill() {
         .unwrap();
     assert_eq!(reply["model"], "removed-codex-alias");
 
+    mock.abort();
+}
+
+#[tokio::test]
+async fn syncs_missing_prices_from_the_entire_model_catalog() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new()
+        .route(
+            "/v1/models",
+            get(
+                |State(calls): State<Arc<AtomicUsize>>,
+                 headers: HeaderMap,
+                 Query(query): Query<BTreeMap<String, String>>| async move {
+                    assert_eq!(headers["x-api-key"], "test-price-key");
+                    assert_eq!(headers["anthropic-version"], "2023-06-01");
+                    assert!(!headers.contains_key("authorization"));
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let quote = json!({
+                        "unit":"per_million_tokens", "currency":"USD", "input":"2",
+                        "output":"3", "cache_read":"0.5", "cache_write":"1"
+                    });
+                    Json(match query.get("after_id").map(String::as_str) {
+                        None => {
+                            let mut incomplete = quote.clone();
+                            incomplete.as_object_mut().unwrap().remove("cache_write");
+                            json!({"data":[
+                            {"id":"manual","pricing":quote},
+                            {"id":"selected","pricing":incomplete}
+                        ],"has_more":true,"last_id":"selected"})
+                        }
+                        Some("selected") => json!({"data":[
+                        {"id":"future","pricing":quote},
+                        {"id":"second-page","pricing":quote}
+                    ],"has_more":false}),
+                        _ => panic!("incorrect pagination cursor"),
+                    })
+                },
+            ),
+        )
+        .with_state(calls.clone());
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let upstream = listener.local_addr().unwrap();
+    let mock = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let (_child, base, admin, generic, _) = start(&data, port).await;
+    let http = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    http.put(format!("{base}/admin/settings"))
+        .bearer_auth(&admin)
+        .json(&json!({"revision":0,"upstreams":[{
+            "id":"u","name":"Pricing catalog","protocols":["messages"],
+            "base_url":format!("http://{upstream}"),"api_key":"test-price-key",
+            "models":["manual","future"],"default_model":"selected"
+        }]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let file = data.join("pricing.json");
+    std::fs::write(&file, json!({"rules":[
+        {"label":"Manual","upstream":"u","model":"manual","currency":"CNY","input":"9","output":"18","cache_read":"0","cache_write":"0"},
+        {"label":"Future","upstream":"u","model":"future","currency":"USD","from":"2099-01-01T00:00:00Z","input":"7","output":"8","cache_read":"0","cache_write":"0"}
+    ]}).to_string()).unwrap();
+    let sync = |key: &str, model: &str| {
+        http.post(format!("{base}/admin/pricing/sync"))
+            .bearer_auth(key)
+            .json(&json!({"id":"u","model":model}))
+    };
+    assert_eq!(
+        sync(&generic, "selected").send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(sync(&admin, "unknown").send().await.unwrap().status(), 400);
+    let active: Value = sync(&admin, "manual")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(active["queried"], false);
+    assert_eq!(active["priced"], true);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let result: Value = sync(&admin, "selected")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(result["queried"], true);
+    assert_eq!(result["priced"], false);
+    assert_eq!(result["added"], 1);
+    let rules = &result["pricing"]["rules"];
+    assert_eq!(rules.as_array().unwrap().len(), 3);
+    assert_eq!(rules[0]["currency"], "CNY");
+    assert_eq!(rules[0]["input"], "9");
+    assert_eq!(rules[1]["input"], "7");
+    assert_eq!(rules[1]["from"], "2099-01-01T00:00:00Z");
+    assert_eq!(rules[2]["model"], "second-page");
+    assert_eq!(rules[2]["cache_read"], "0.5");
+    let disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(&disk["rules"], rules);
+
+    std::fs::write(&file, "{").unwrap();
+    assert_eq!(sync(&admin, "selected").send().await.unwrap().status(), 400);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "{");
     mock.abort();
 }
 

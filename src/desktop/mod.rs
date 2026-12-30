@@ -101,7 +101,7 @@ impl Page {
         match self {
             Self::Usage => "查看本机转发请求、Token 用量和费用估算。",
             Self::Upstreams => "配置上游接口和凭据，并发现可用模型。",
-            Self::Routes => "按上游浏览已获取的模型，勾选后在客户端接入中一键启动。",
+            Self::Routes => "点击卡头勾选模型，调整输出上限和推理强度后点击应用。",
             Self::Clients => "用开关管理本机客户端配置，不必复制地址或密钥。",
             Self::Background => "管理本机转发服务、窗口关闭行为和当前用户的登录自启动。",
         }
@@ -126,6 +126,8 @@ struct Desktop {
     upstream_editor: Option<pages::UpstreamDraft>,
     confirm: Option<pages::Confirm>,
     selected_models: api::ModelSelection,
+    default_model: Option<api::ModelKey>,
+    model_reasoning: Vec<api::ModelReasoning>,
     launch_pending: Option<preferences::LaunchProfile>,
     applied_launch: bool,
     model_card_search: String,
@@ -169,6 +171,8 @@ impl Desktop {
             upstream_editor: None,
             confirm: None,
             selected_models: launch.models,
+            default_model: launch.default_model,
+            model_reasoning: launch.reasoning,
             launch_pending: None,
             applied_launch,
             model_card_search: String::new(),
@@ -191,11 +195,8 @@ impl Desktop {
         if self.pending.is_some() {
             return;
         }
-        if let Operation::StartClients(clients, models) = &op {
-            self.launch_pending = Some(preferences::LaunchProfile {
-                clients: clients.clone(),
-                models: models.clone(),
-            });
+        if let Operation::StartClients(profile) = &op {
+            self.launch_pending = Some(profile.clone());
         }
         if matches!(&op, Operation::Usage(_) | Operation::Start(_)) {
             self.next_usage_refresh = Instant::now() + USAGE_REFRESH_INTERVAL;
@@ -286,6 +287,48 @@ impl Desktop {
                 }
                 self.pricing = Some(pricing);
             }
+            Ok(Done::PricesSynced(dashboard, (_, model), result)) => {
+                let prefix = if let Some(dashboard) = dashboard {
+                    self.dashboard = Some(dashboard);
+                    self.upstream_editor = None;
+                    "上游设置已保存。"
+                } else {
+                    ""
+                };
+                self.note = Some(match result {
+                    Ok(sync) => {
+                        self.pricing = Some(sync.pricing);
+                        if !sync.queried {
+                            (
+                                false,
+                                format!("{prefix}默认模型 {model} 已有有效报价，无需查询上游。"),
+                            )
+                        } else if sync.priced {
+                            (
+                                false,
+                                format!(
+                                    "{prefix}已查询上游模型列表并导入 {} 条计价规则。",
+                                    sync.added
+                                ),
+                            )
+                        } else {
+                            (
+                                true,
+                                format!(
+                                    "{prefix}已导入 {} 条计价规则；默认模型 {model} 仍无有效报价，请检查或手动补充 pricing.json。",
+                                    sync.added
+                                ),
+                            )
+                        }
+                    }
+                    Err(error) => (
+                        true,
+                        format!(
+                            "{prefix}同步 {model} 的价格失败：{error:#}。可重试或手动补充 pricing.json。"
+                        ),
+                    ),
+                });
+            }
             Ok(Done::Stopped) => {
                 self.dashboard = None;
                 self.pricing = None;
@@ -293,6 +336,21 @@ impl Desktop {
                 self.note = Some((false, "后台已停止。可在此重新启动。".into()));
             }
             Err(e) => self.note = Some((true, format!("{e:#}"))),
+        }
+        if let Some(dashboard) = &self.dashboard {
+            self.selected_models.retain(|(id, model)| {
+                dashboard
+                    .settings
+                    .actual(id)
+                    .is_some_and(|u| u.models.contains(model))
+            });
+            if self
+                .default_model
+                .as_ref()
+                .is_some_and(|key| !self.selected_models.contains(key))
+            {
+                self.default_model = None;
+            }
         }
     }
     fn select_page(&mut self, page: Page) {
@@ -326,7 +384,7 @@ impl eframe::App for Desktop {
                 ui.add_space(5.0);
                 ui.label(RichText::new("VULCAN").size(27.0).strong().color(ACCENT));
                 ui.label(
-                    RichText::new("TOKEN ROUTER")
+                    RichText::new(concat!("TOKEN ROUTER  v", env!("CARGO_PKG_VERSION")))
                         .size(11.0)
                         .monospace()
                         .color(MUTED),
@@ -571,12 +629,8 @@ pub async fn run_login_profile(port: u16, dir: PathBuf) -> Result<()> {
     if profile.clients.is_empty() || profile.models.is_empty() {
         return Ok(());
     }
-    if let Done::ClientsStarted(_, true, report) = api::perform(
-        Operation::StartClients(profile.clients, profile.models),
-        port,
-        dir,
-    )
-    .await?
+    if let Done::ClientsStarted(_, true, report) =
+        api::perform(Operation::StartClients(profile), port, dir).await?
     {
         anyhow::bail!("登录自启动接入未全部完成：\n{report}");
     }

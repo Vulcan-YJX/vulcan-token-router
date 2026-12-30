@@ -179,12 +179,81 @@ async fn discover(
         .actual(&body.id)
         .cloned()
         .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "上游不存在"))?;
+    check_discovery_origin(&app, &u)?;
+    let models = proxy::discover(&app.http, &u).await?;
+    Ok(Json(
+        json!({"models": models.models, "model_output_limits": models.limits}),
+    ))
+}
+
+fn check_discovery_origin(app: &App, u: &config::Upstream) -> Result<(), ApiError> {
     if u.base().is_ok_and(|url| {
         url.host_str() == Some("127.0.0.1") && url.port_or_known_default() == Some(app.port)
     }) {
         return Err(ApiError::bad("上游不能使用路由器自身地址"));
     }
-    Ok(Json(json!({"models":proxy::discover(&app.http,&u).await?})))
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PriceSync {
+    id: String,
+    model: String,
+}
+async fn sync_prices(
+    State(app): State<App>,
+    h: HeaderMap,
+    Json(body): Json<PriceSync>,
+) -> Result<Json<Value>, ApiError> {
+    admin(&app, &h)?;
+    let upstream = app
+        .settings
+        .read()
+        .await
+        .actual(&body.id)
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "上游不存在"))?;
+    if !upstream.models.contains(&body.model)
+        && upstream.default_model.as_deref() != Some(&body.model)
+    {
+        return Err(ApiError::bad("该模型不在此上游的已发现模型或默认模型中"));
+    }
+    {
+        let mut pricing = app.pricing.write().await;
+        pricing
+            .reload_checked()
+            .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+        if pricing.current_price(&body.id, &body.model) {
+            return Ok(Json(
+                json!({"added":0,"queried":false,"priced":true,"pricing":&*pricing}),
+            ));
+        }
+    }
+    check_discovery_origin(&app, &upstream)?;
+    let discovered = tokio::time::timeout(
+        Duration::from_secs(35),
+        proxy::discover(&app.http, &upstream),
+    )
+    .await
+    .map_err(|_| ApiError::upstream("同步上游计价超时"))??;
+    let cfg = app.settings.read().await;
+    if !cfg.actual(&body.id).is_some_and(|u| {
+        u.base_url == upstream.base_url
+            && u.api_key == upstream.api_key
+            && u.protocols == upstream.protocols
+    }) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "同步期间上游连接设置已改变，请重试",
+        ));
+    }
+    let mut pricing = app.pricing.write().await;
+    let added = pricing
+        .import_missing(discovered.prices)
+        .map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Json(
+        json!({"added":added,"queried":true,"priced":pricing.current_price(&body.id, &body.model),"pricing":&*pricing}),
+    ))
 }
 #[derive(Deserialize)]
 struct Auto {
@@ -281,6 +350,7 @@ pub async fn serve(listener: std::net::TcpListener, dir: PathBuf) -> anyhow::Res
     let router = Router::new()
         .route("/health", get(|| async { StatusCode::NO_CONTENT }))
         .route("/admin/pricing", get(price_status).post(reload_prices))
+        .route("/admin/pricing/sync", post(sync_prices))
         .route("/identity/{nonce}", get(identity))
         .route("/admin/settings", get(settings).put(store))
         .route("/admin/models", post(discover))
